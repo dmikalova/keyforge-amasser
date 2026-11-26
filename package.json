@@ -21,7 +21,7 @@
   "name": "keyforge-amasser",
   "repository": {
     "type": "git",
-    "url": "https://github.com/dmikalova/keyforge-scripts"
+    "url": "https://github.com/dmikalova/keyforge-amasser"
   },
   "scripts": {
     "build": "bash scripts/build.sh",
