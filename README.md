@@ -30,8 +30,7 @@ MV has the following issues:
 TCO has the following issues:
 
 - An import to TCO waits 5 minutes between decks because of its rate limit. 1000 decks take about 3 days.
-- Decks that require extra information such as Prophetic Visions will have default values set - delete and manually import the deck in TCO to set prophecies.
-- Decks from unsupported sets such as Crucible Clash will be skipped. Once the set is supported, clear data in the extension and run a new sync.
+- Decks from unsupported sets such as Menagerie will be skipped. Once the set is supported, clear data in the extension and run a new sync.
 
 ## Installation
 
