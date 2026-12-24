@@ -1,6 +1,6 @@
 {
   "name": "keyforge-amasser",
-  "version": "2.3.2",
+  "version": "2.4.0",
   "private": true,
   "description": "Sync KeyForge decks from Master Vault to Decks of KeyForge, The Crucible Online and keyforge.cards",
   "license": "Apache-2.0",
