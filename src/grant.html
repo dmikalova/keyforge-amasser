@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>KeyForge Amasser site access</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, sans-serif;
+      }
+      body {
+        max-width: 32rem;
+        margin: 4rem auto;
+        padding: 0 1rem;
+        line-height: 1.5;
+      }
+      button {
+        min-height: 2.5rem;
+        padding: 0.5rem 1.25rem;
+        font: inherit;
+        font-weight: 600;
+        border-radius: 0.5rem;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Site access</h1>
+    <p id="text">Amasser needs access to a site to sync with it.</p>
+    <p><button type="button" id="allow">Allow</button></p>
+    <p id="done" hidden></p>
+    <script src="grant.js"></script>
+  </body>
+</html>

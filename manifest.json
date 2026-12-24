@@ -18,7 +18,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "@keyforge-amasser",
-      "strict_min_version": "112.0",
+      "strict_min_version": "128.0",
       "data_collection_permissions": {
         "required": ["authenticationInfo", "websiteContent"],
         "optional": ["technicalAndInteraction"]
@@ -27,37 +27,22 @@
   },
   "content_scripts": [
     {
-      "all_frames": true,
-      "js": ["dist/content-dok.js"],
-      "matches": ["https://decksofkeyforge.com/*", "https://www.decksofkeyforge.com/*"],
-      "run_at": "document_idle"
-    },
-    {
-      "js": ["dist/content-mv.js"],
-      "matches": ["https://*.keyforgegame.com/*"],
-      "run_at": "document_idle"
-    },
-    {
-      "all_frames": true,
-      "js": ["dist/content-tco.js"],
-      "matches": ["https://thecrucible.online/*", "https://*.thecrucible.online/*"],
-      "run_at": "document_idle"
-    },
-    {
       "js": ["dist/content-amasser.js"],
       "matches": ["https://amasser.keyforge.cards/*"],
       "run_at": "document_start"
     }
   ],
   "host_permissions": [
-    "https://*.decksofkeyforge.com/*",
-    "https://decksofkeyforge.com/*",
-    "https://*.keyforgegame.com/*",
-    "https://*.thecrucible.online/*",
-    "https://thecrucible.online/*",
     "https://amasser.keyforge.cards/*",
     "https://login.keyforge.cards/*",
     "https://decks.keyforge.cards/*"
+  ],
+  "optional_host_permissions": [
+    "https://*.keyforgegame.com/*",
+    "https://decksofkeyforge.com/*",
+    "https://*.decksofkeyforge.com/*",
+    "https://thecrucible.online/*",
+    "https://*.thecrucible.online/*"
   ],
   "icons": {
     "48": "icons/amasser-48.png",
@@ -68,7 +53,7 @@
     "page": "dist/options.html",
     "open_in_tab": true
   },
-  "permissions": ["alarms", "cookies", "storage"],
+  "permissions": ["alarms", "cookies", "scripting", "storage"],
   "web_accessible_resources": [
     {
       "resources": ["icons/dok.png", "icons/kfc.svg"],

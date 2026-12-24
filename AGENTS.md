@@ -28,6 +28,12 @@ and keyforge.cards (kf.c).
 - Use the MV deck transfers (`GET /api/decks/transfers`) to find changed
   decks. Crawl MV only for the decks that changed, at the normal MV pace.
 - Keep the delete options off by default.
+- Keep Master Vault, DoK and TCO as optional site access
+  (`optional_host_permissions`, `src/access.ts`). Register their content
+  scripts in code when the access is granted. Only a click in an extension
+  page can grant access, so the Amasser page opens `grant.html`. Skip a site
+  without access in the sync and warn once. Add a new site as optional
+  access: a new required host makes Chrome turn Amasser off after the update.
 
 ## Development
 

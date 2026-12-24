@@ -768,6 +768,30 @@ describe("notes", () => {
     expect(reads()).toBe(2);
   });
 
+  it("skips DoK without its access and warns once", async () => {
+    const r = rig();
+    r.noAccess.add("dok");
+    await withSettings(r, (s) => {
+      s.notes.sync = true;
+      s.targets.dok = true;
+    });
+    await r.store.putAccount(account({ site: "dok", id: "amy" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1" }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", user: { id: "k1" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    await run(r);
+    expect(r.net.calls.filter((c) => c.url.includes("decksofkeyforge.com"))).toEqual([]);
+    const warns = (await r.store.log()).filter((e) => e.text.startsWith("No access to"));
+    expect(warns.map((e) => e.text)).toEqual([
+      "No access to Decks of KeyForge: allow it on the Amasser page.",
+    ]);
+  });
+
   it("keeps both notes when both sites changed one and there is no winner", async () => {
     const r = rig();
     await withSettings(r, (s) => {

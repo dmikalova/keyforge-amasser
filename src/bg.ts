@@ -1,3 +1,4 @@
+import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
 import { type Fetch, sleep } from "./http.ts";
 import { type LogFields, route, siteOf } from "./log.ts";
@@ -117,6 +118,7 @@ const engine = new Engine({
       return null;
     }
   },
+  access: hasAccess,
   now: Date.now,
   sleep,
   log: note,
@@ -264,7 +266,7 @@ const signInTab = async (site: "dok" | "tco", url: string): Promise<void> => {
 /** Needs tells if a sync uses the site but has no live account for it. */
 const needs = async (site: "dok" | "tco", s: Settings): Promise<boolean> => {
   const used = site === "dok" ? s.targets.dok || s.notes.sync || s.notes.tags : s.targets.tco;
-  return used && !(await store.accounts(site)).some((a) => !a.signedOut);
+  return used && (await hasAccess(site)) && !(await store.accounts(site)).some((a) => !a.signedOut);
 };
 
 /** SignInTabs gets the missing DoK and TCO sign-ins before a sync. */
@@ -314,6 +316,7 @@ const state = async (): Promise<State> => {
     log: await store.log(),
     reportsAllowed: await reportsAllowed(),
     lastReport: (await store.meta<ErrorReport>("lastReport")) ?? null,
+    access: await accessAll(),
   };
 };
 
@@ -354,7 +357,8 @@ const allowed = (r: Request, sender: chrome.runtime.MessageSender): boolean => {
   if (sender.id !== chrome.runtime.id) {
     return false;
   }
-  if (sender.tab === undefined) {
+  // An extension page, such as the site access page, can be in a tab too.
+  if (sender.tab === undefined || sender.url?.startsWith(chrome.runtime.getURL(""))) {
     return true;
   }
   const h = host(sender.url);
@@ -455,6 +459,16 @@ const handle = async (r: Request): Promise<unknown> => {
     case "AUTH_TCO":
       await authTco(r.token);
       return { ok: true };
+    case "ALLOW_SITE": {
+      if (!isOptionalSite(r.site)) {
+        throw new Error("unknown site");
+      }
+      await chrome.tabs.create({ url: chrome.runtime.getURL(`dist/grant.html?site=${r.site}`) });
+      return { ok: true };
+    }
+    case "ACCESS_CHANGED":
+      await syncScripts();
+      return { ok: true };
   }
 };
 
@@ -497,3 +511,8 @@ chrome.action.onClicked.addListener(() => {
 chrome.runtime.onInstalled.addListener(() => {
   void ready;
 });
+
+// The person can grant or take away the access of a site in the browser too.
+chrome.permissions.onAdded.addListener(() => void syncScripts());
+chrome.permissions.onRemoved.addListener(() => void syncScripts());
+void syncScripts();

@@ -117,6 +117,8 @@ export interface Rig {
   statuses: Status[];
   reports: LogFields[][];
   mvToken: { value: string | null };
+  /** The sites that the person did not grant access to. */
+  noAccess: Set<string>;
 }
 
 export const rig = (): Rig => {
@@ -127,6 +129,7 @@ export const rig = (): Rig => {
   const reports: LogFields[][] = [];
   const mvToken = { value: null as string | null };
   let clock = 1_000;
+  const noAccess = new Set<string>();
   const engine = new Engine(
     {
       store,
@@ -134,6 +137,7 @@ export const rig = (): Rig => {
       dok: new Dok(net.fetch),
       tco: new Tco(net.fetch),
       kfc: new Kfc(net.fetch, () => clock),
+      access: (site) => Promise.resolve(!noAccess.has(site)),
       mvToken: () => Promise.resolve(mvToken.value),
       now: () => (clock += 1),
       sleep: (_ms, signal) => (signal.aborted ? Promise.reject(signal.reason) : Promise.resolve()),
@@ -146,7 +150,7 @@ export const rig = (): Rig => {
     },
     fastPace,
   );
-  return { kv, store, net, engine, statuses, reports, mvToken };
+  return { kv, store, net, engine, statuses, reports, mvToken, noAccess };
 };
 
 /** MvDecks answers the Master Vault deck pages from a newest-first list of deck IDs. */

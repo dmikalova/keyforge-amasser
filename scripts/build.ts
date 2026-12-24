@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { build } from "vite-plus";
 
-const entries = ["bg", "content-amasser", "content-dok", "content-mv", "content-tco"];
+const entries = ["bg", "content-amasser", "content-dok", "content-mv", "content-tco", "grant"];
 
 const pack = process.argv.includes("--pack");
 
@@ -42,7 +42,7 @@ for (const name of entries) {
   });
 }
 
-for (const f of ["options.html"]) {
+for (const f of ["options.html", "grant.html"]) {
   copyFileSync(`src/${f}`, `dist/${f}`);
 }
 

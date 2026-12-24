@@ -105,7 +105,9 @@ export type Request =
   | { type: "REMOVE_ACCOUNT"; site: Site; id: string }
   | { type: "CONNECT_KFC"; token: string }
   | { type: "AUTH_DOK"; token: string }
-  | { type: "AUTH_TCO"; token: string };
+  | { type: "AUTH_TCO"; token: string }
+  | { type: "ALLOW_SITE"; site: "mv" | "dok" | "tco" }
+  | { type: "ACCESS_CHANGED" };
 
 export type SyncReason = "button" | "alarm" | "scan" | "mv-page" | "settings" | "signin";
 
@@ -135,6 +137,8 @@ export interface State {
   reportsAllowed: boolean;
   /** The last error report that Amasser sent, or null. */
   lastReport: ErrorReport | null;
+  /** Whether the person granted Amasser the access of each optional site. */
+  access: Record<"mv" | "dok" | "tco", boolean>;
 }
 
 export const accountKey = (a: { site: Site; id: string }): string => `${a.site}:${a.id}`;

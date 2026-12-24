@@ -72,6 +72,8 @@ export interface Deps {
   dok: Dok;
   tco: Tco;
   kfc: Kfc;
+  /** Access tells whether the person granted Amasser the access of a site. */
+  access: (site: "mv" | "dok" | "tco") => Promise<boolean>;
   /** MvToken reads the token of the Master Vault sign-in of the browser. */
   mvToken: () => Promise<string | null>;
   now: () => number;
@@ -151,6 +153,8 @@ export class Engine {
   private run = 0;
   /** The accolade counts of the Master Vault pages that the running sync read. */
   private accolades = new Map<string, number>();
+  /** The sites without access that this sync already warned about. */
+  private noAccess = new Set<Site>();
   /** The decks that the running sync added, by site. */
   private added: Partial<Record<Site, number>> = {};
 
@@ -217,6 +221,26 @@ export class Engine {
     this.d.log(text, { ...fields, run: this.run });
   }
 
+  /**
+   * Reach tells whether the sync can use a site: keyforge.cards always, an
+   * optional site only with its access. A site without access gets one
+   * warning in each sync.
+   */
+  private async reach(site: Site): Promise<boolean> {
+    if (site === "kfc" || (await this.d.access(site))) {
+      return true;
+    }
+    if (!this.noAccess.has(site)) {
+      this.noAccess.add(site);
+      this.say(`No access to ${siteNames[site]}: allow it on the Amasser page.`, {
+        site,
+        step: "access",
+        level: "warn",
+      });
+    }
+    return false;
+  }
+
   /** Fail keeps an error of the running sync for the log and the status. */
   private fail(text: string, fields: LogFields = {}): void {
     this.errors.push({ ...fields, run: this.run, text });
@@ -266,6 +290,7 @@ export class Engine {
     this.errors = [];
     this.added = {};
     this.accolades = new Map();
+    this.noAccess = new Set();
     this.run = now();
     this.say(`sync start: ${reason}${only === "" ? "" : ` (${only})`}`, { step: "start" });
     this.d.notify(
@@ -281,16 +306,20 @@ export class Engine {
     try {
       await this.settingsSync(signal);
       const settings = await store.settings();
-      await this.currentMv(signal);
+      if (await this.d.access("mv")) {
+        await this.currentMv(signal);
+      }
       if (only !== "") {
         await this.resync(only, settings, signal);
         return;
       }
       for (const a of await store.accounts("mv")) {
-        await this.each(a, signal, () => this.mvAccount(a, signal));
+        if (await this.reach("mv")) {
+          await this.each(a, signal, () => this.mvAccount(a, signal));
+        }
       }
       for (const t of targets) {
-        if (!settings.targets[t]) {
+        if (!settings.targets[t] || !(await this.reach(t))) {
           continue;
         }
         for (const a of await store.accounts(t)) {
@@ -300,7 +329,11 @@ export class Engine {
           await this.each(a, signal, () => this.target(t, a, settings, signal));
         }
       }
-      if ((settings.notes.sync || settings.notes.tags) && (await this.notesDue(reason))) {
+      if (
+        (settings.notes.sync || settings.notes.tags) &&
+        (await this.notesDue(reason)) &&
+        (await this.reach("dok"))
+      ) {
         await this.notesSync(settings, signal);
         await store.setMeta(notesKey, now());
       }
@@ -344,6 +377,9 @@ export class Engine {
     const { store } = this.d;
     const a = (await store.accounts()).find((x) => accountKey(x) === key);
     if (a === undefined) {
+      return;
+    }
+    if (!(await this.reach(a.site))) {
       return;
     }
     if (a.site === "mv") {
