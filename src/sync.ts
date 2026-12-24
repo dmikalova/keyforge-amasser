@@ -32,6 +32,9 @@ const libraryKey = (t: Target, a: Account): string =>
 /** AccoladesKey names the accolade counts last sent to a keyforge.cards account. */
 const accoladesKey = (a: Account): string => `accolades.kfc.${a.id}`;
 
+/** NotesKey names the time of the last notes sync. */
+const notesKey = "notes.last";
+
 export interface Pace {
   mvPage: number;
   mvRetry: number;
@@ -44,6 +47,11 @@ export interface Pace {
   stale: number;
   /** The time between two DoK or TCO library reads. */
   library: number;
+  /**
+   * The time between two notes syncs that a scan, an alarm or a page visit
+   * starts. DoK has no edit time, so each notes sync reads all the notes.
+   */
+  notes: number;
 }
 
 export const pace: Pace = {
@@ -55,6 +63,7 @@ export const pace: Pace = {
   heartbeat: 20_000,
   stale: 120_000,
   library: 7 * 24 * 3_600_000,
+  notes: 3_600_000,
 };
 
 export interface Deps {
@@ -240,6 +249,18 @@ export class Engine {
     }
   }
 
+  /**
+   * NotesDue reports whether this sync copies the notes: always for the Sync
+   * button and a settings change, else once in each notes period.
+   */
+  private async notesDue(reason: SyncReason): Promise<boolean> {
+    if (reason === "button" || reason === "settings") {
+      return true;
+    }
+    const last = await this.d.store.meta<number>(notesKey);
+    return last === undefined || this.d.now() - last >= this.p.notes;
+  }
+
   private async sync(signal: AbortSignal, reason: SyncReason, only: string): Promise<void> {
     const { store, now } = this.d;
     this.errors = [];
@@ -279,8 +300,9 @@ export class Engine {
           await this.each(a, signal, () => this.target(t, a, settings, signal));
         }
       }
-      if (settings.notes.sync || settings.notes.tags) {
+      if ((settings.notes.sync || settings.notes.tags) && (await this.notesDue(reason))) {
         await this.notesSync(settings, signal);
+        await store.setMeta(notesKey, now());
       }
     } catch (e) {
       // A cancel is the person's own choice, so it is not an error in the log.

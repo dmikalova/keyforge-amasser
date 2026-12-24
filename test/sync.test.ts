@@ -736,6 +736,38 @@ describe("notes", () => {
     expect(r.net.count("POST", "https://decksofkeyforge.com/api/tags/secured")).toBe(1);
   });
 
+  it("reads the DoK notes once in each notes period for a scan", async () => {
+    const r = rig();
+    await withSettings(r, (s) => {
+      s.notes.sync = true;
+    });
+    await r.store.putAccount(account({ site: "dok", id: "amy" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1" }));
+    await r.store.addSiteIds("dok", "amy", { a: "1" });
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", user: { id: "k1" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("GET", "https://decksofkeyforge.com/api/userdeck/secured/notes", () => ({
+      json: [],
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/notes", () => ({
+      json: { decks: [] },
+    }));
+    const reads = () =>
+      r.net.count("GET", "https://decksofkeyforge.com/api/userdeck/secured/notes");
+    for (const reason of ["scan", "scan", "alarm"] as const) {
+      expect(r.engine.start(reason)).toBe(true);
+      await r.engine.wait();
+    }
+    expect(reads()).toBe(1);
+    await run(r);
+    expect(reads()).toBe(2);
+  });
+
   it("keeps both notes when both sites changed one and there is no winner", async () => {
     const r = rig();
     await withSettings(r, (s) => {

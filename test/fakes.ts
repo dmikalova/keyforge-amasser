@@ -106,6 +106,7 @@ export const fastPace: Pace = {
   heartbeat: 1,
   stale: 1,
   library: 1_000_000,
+  notes: 1_000_000,
 };
 
 export interface Rig {
