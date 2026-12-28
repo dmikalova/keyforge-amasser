@@ -1,0 +1,387 @@
+# Plan: deck scanning, locations and the Android app
+
+Status: draft for approval (2026-12-28).
+
+Sources: the Notion page "Amasser — deck scanning, locations and the Android
+app" and ADRs 0001 to 0005 in `docs/adr/`. If this plan and an ADR do not
+agree, the ADR wins, except where a decision below changes the ADR. A PR
+that makes such a change also updates the ADR.
+
+## Spec
+
+### Objective
+
+The user scans a pile of decks on desktop or on an Android phone. Amasser
+registers each deck in Master Vault (MV) at a safe pace, marks it as mine on
+keyforge.cards (kf.c), and files it in a slot of the user's boxes. Users of
+The Archivist can import their scans.
+
+### What is already done
+
+- ADRs 0001 to 0005 are accepted.
+- Publish automation for the extension: `scripts/release.ts` (`vp run
+  release`), `.github/workflows/publish.yaml` (check, pack, `ext-v*`
+  release, Chrome Web Store through WIF, AMO), `secrets/amasser.sops.json`
+  and the `amasser-publish` service account in the infrastructure repo.
+- Not done: `release:app`, the Android job, `store/`, the keystore.
+
+### Hard rules (from AGENTS.md and ADR 0001)
+
+- A deck code goes only to MV. kf.c gets `hex(sha256("amasser-code-v1:" +
+  CODE))`, never the code. No code in logs, error reports or the sync log.
+- Tokens stay in the extension or the app storage.
+- MV calls from the queue: one each 5 s; on a 429 double the wait up to
+  2 min; back to 5 s after a success. Log each 429 (without the code).
+- No popup or tab without a user action.
+- No change to infrastructure, secrets or store credentials without the
+  user's approval. Approval of this plan approves the infrastructure child
+  task below, which adds only empty (`unset`) secret keys.
+
+### Interfaces
+
+MV client (`src/sites/mv.ts`):
+
+```ts
+type RegisterResult =
+  | { kind: "owned"; deckId: string | null } // 201 has the UUID, a 409 does not
+  | { kind: "claimed" }
+  | { kind: "invalid"; status: number } // 400, 404
+  | { kind: "error"; status: number | null; retryAfterMs: number | null }; // 429, 5xx, network
+register(token, code, signal): Promise<RegisterResult>      // POST /api/decks/v2/
+deckIdForCode(token, code, signal): Promise<string | null>  // GET /api/decks/codes/{CODE}/
+```
+
+Code module (`src/scan/code.ts`): `parseScan(text)` returns
+`{ kind: "code", code } | { kind: "clone", code } | { kind: "deck", deckId }
+| { kind: "unknown" }`, and `codeHash(code)` with WebCrypto.
+
+Layout module (`src/scan/layout.ts`): `parseLayout(text)` returns boxes or
+line errors; `nextSlot(layout, filled, mode)` with mode `append`,
+`fillGaps` or `{ reserved: box }`.
+
+Engine contract (`src/engine/api.ts`), the same on desktop and in the app:
+
+```ts
+interface ScanEngine {
+  scan(
+    text: string,
+    opts: { mode: "add" | "refile"; fileAway: boolean; reservedBox?: string },
+  ): Promise<ScanItem>;
+  queue(): Promise<ScanItem[]>;
+  retry(id: string): Promise<void>;
+  retryAll(): Promise<void>;
+  status(): Promise<QueueStatus>; // left, eta, banner text
+  linkClone(copyId: string, to: { code: string } | { deckId: string }): Promise<void>;
+  onChange(cb: (s: QueueStatus) => void): () => void;
+}
+```
+
+A `ScanItem` never holds the code after the page gets it: it holds the
+hash prefix for display, the status, the slot and the deck name.
+
+kf.c routes (keyforge-decks, all for the signed-in user only):
+
+- `GET /api/amasser/copies?hash=…` → the copy with that hash, or 404.
+- `GET /api/amasser/copies` → all copies of the user (for the local hash
+  map and the slot picker).
+- `POST /api/amasser/copies` → create or update copies with history.
+- `GET /api/amasser/copies?unlinked=1` → clones without a deck.
+
+### Success criteria
+
+- A desktop scan of 20 new decks registers them, marks them as mine and
+  files them in order, with no MV call faster than each 5 s.
+- `my.location=B215`, `my.location:B2` and `my.location.status=claimed`
+  find the right decks on decks.keyforge.cards.
+- An Archivist CSV import puts each deck in the mapped slot with its history.
+- The Android app scans and registers a deck without a desktop browser.
+- A version bump of `app/package.json` on main publishes a signed APK as an
+  `app-v*` GitHub release.
+
+### Not in scope
+
+- iOS, the full DoK and TCO sync in the app, the Google Play upload
+  (version 2, or after the user's first manual Play upload).
+- The message to jtrussell (the user sends it).
+
+### Checks per repo
+
+- keyforge-amasser: `vp check` and `vp test` (lefthook runs them too).
+- keyforge.cards: the lefthook checks, `mage templ`, and `mage ui:check`;
+  check changed pages in headless Chromium.
+- keyforge-decks: the lefthook checks, `mage templ`, and the Go tests.
+- infrastructure: the lefthook checks.
+
+## Child tasks, in merge order
+
+Each child task is one PR with a conventional-commit title.
+
+### 1. keyforge-amasser — Add the MV register client, the scan code parser and the code hash
+
+- Ships this plan file.
+- `Mv.register` and `Mv.deckIdForCode`. Take the codes route from The
+  Archivist source (github.com/jtrussell/the-archivist). Send
+  `X-Authorization: Token` on the register call (the HAR).
+- `src/scan/code.ts`: the four QR forms, uppercase, the code regex, the
+  3 s repeat filter, `codeHash`.
+
+Acceptance:
+
+- Tests cover 201 (UUID), 409 "already in your collection" (`owned`), 409
+  "claimed by another user" (`claimed`), 400 and 404 (`invalid`), 429 with
+  and without `Retry-After`, 5xx, a network error, an unknown 409 text
+  (`error`).
+- Tests cover each QR form, a lowercase code, a clone, a deck URL, junk.
+- `codeHash("48G8C-4W793-7VMQH")` matches a fixed vector.
+- No code text in a thrown error message or a log line (test).
+- `vp check` and `vp test` pass.
+
+### 2. keyforge-amasser — Add the box layout parser and the slot picker
+
+- `src/scan/layout.ts` as in ADR 0002: ranges, capacity, `reserved`, `#`
+  comments, slot width, append, fill gaps, reserved box, new box after the
+  last (E6 → E7).
+
+Acceptance:
+
+- Tests: the ADR example layout gives A100–A159 and B200–B299; append skips
+  reserved boxes; fill gaps picks the lowest free slot; a full reserved box
+  gives an error; the last box full makes E7 with the last capacity; bad
+  lines give an error with the line number; other letters and capacities
+  (for example `Z9 7`) work.
+- `vp check` and `vp test` pass.
+
+### 3. keyforge-decks — Add deck copies and the location detail kind
+
+- Tables `deck_copies` and `deck_copy_history` (migration), the
+  `location` kind (one for each person, counts to the limit of 12), the
+  `/api/amasser/copies` routes above.
+- A hash lookup only returns copies of the caller.
+
+Acceptance:
+
+- Migration up and down run in tests.
+- A route test shows user B cannot see a copy of user A with the same hash.
+- A second `location` detail for one person is refused.
+- Writing a copy appends a history row; the last row is the current slot.
+- The repo checks and Go tests pass.
+
+### 4. keyforge-decks — Add the location search terms and show copies
+
+- `my.location=`, `my.location:` (box and column prefix),
+  `my.location.status=`; fix `deckindex.CustomFieldName` if it refuses
+  `.status`.
+- The deck page shows each copy ("B215 · claimed", "D312 · clone"; not
+  `owned`). Search tiles show the slot.
+
+Acceptance:
+
+- Parser and search tests for each term, with two copies in one slot.
+- `mage ui:check` passes; the deck page and a tile are checked in headless
+  Chromium at phone and desktop widths.
+- The repo checks pass.
+
+### 5. keyforge-amasser — Add the scan queue to the engine
+
+- `Kfc` methods for the copies routes. `src/scan/queue.ts`: the queue
+  steps of ADR 0001, statuses, pace and back-off, the local hash map, Add
+  and Refile modes, File away, slot picks from the local data, clones, KV
+  persistence so the queue survives a service worker restart.
+- No `chrome.*` in the queue: it takes `Fetch`, `KV` and a clock.
+- Layout and scan options go in `Settings` (synced to kf.c with the other
+  settings).
+
+Acceptance:
+
+- Tests with fakes: a known `owned` hash skips MV; a 409 fetches the UUID
+  at the same pace; `claimed`, `invalid` and `error` are still filed;
+  Add keeps an existing slot ("Already filed at B215"); Refile frees the
+  old slot; File away off files nothing; 429 doubles the wait to 2 min and
+  resets after a success; MV calls are at least 5 s apart; a restart
+  resumes the queue.
+- A test asserts no request to a kf.c URL holds the code.
+- `vp check` and `vp test` pass.
+
+### 6. keyforge-amasser — Add the engine interface and the scan bridge messages
+
+- `src/engine/api.ts` (the contract), the desktop engine in `bg.ts`, new
+  messages (`SCAN`, `SCAN_QUEUE`, `SCAN_RETRY`, `SCAN_RETRY_ALL`,
+  `SCAN_STATUS`, `CLONE_LINK`, `CLONE_REFILE`, `CLONES_UNLINKED`) and the
+  `SCAN_CHANGED` push through `content-amasser.ts`.
+- Build `dist/engine.js`: the engine as an ES module without `chrome.*`,
+  for the app.
+- Skip MV without site access, and say so in the scan status.
+
+Acceptance:
+
+- Tests for the message handlers; answers to the page never hold a token
+  or a code.
+- The unpacked build loads in Chromium, and a fake page on the bridge gets
+  a `SCAN_STATUS` answer.
+- `vp check` and `vp test` pass.
+
+### 7. keyforge.cards — Add the box layout setting with a live preview
+
+- A layout text field on amasser.keyforge.cards/settings with a live
+  preview of the boxes and slot ranges, and line errors. The parser is the
+  same rules as task 2 (a small JS port in `js/amasser.js`, with the
+  ADR 0002 example as a shared test case).
+
+Acceptance:
+
+- `mage ui:check` passes; the settings page is checked in headless
+  Chromium; the preview updates as the user types; an error names the line.
+- Keyboard and screen reader labels pass the UI check.
+- The repo checks pass.
+
+### 8. keyforge.cards — Add the scan page at amasser.keyforge.cards/scan
+
+- The camera (BarcodeDetector, with a JS QR fallback), a code field (a USB
+  scanner types in it), the queue list, the banner, the slot in large text,
+  Add / Refile, File away, reserved box picker, Mute, sounds and vibration,
+  the clone prompt (scan the original, search by name, skip).
+- The page uses only the `engine` object (from the bridge on desktop).
+- Without the extension, the page explains how to install it.
+
+Acceptance:
+
+- `mage ui:check` passes; the page is checked in headless Chromium at phone
+  and desktop widths with a fake engine; typing a code and Enter queues it.
+- The camera starts only after a click.
+- The page never sends a code to a kf.c URL (network check in Chromium).
+- The repo checks pass.
+
+### 9. keyforge.cards — List unlinked clones on the sync page
+
+- A list of clones without a deck, with Link and Refile buttons, through
+  the engine.
+
+Acceptance:
+
+- `mage ui:check` passes; the list is checked in headless Chromium with a
+  fake engine.
+- The repo checks pass.
+
+### 10. keyforge-amasser — Release Amasser 2.5.0 with desktop scanning
+
+- README feature list, then `vp run release 2.5.0`. The merge publishes.
+
+Acceptance:
+
+- The user did one real scan with the unpacked build: a new deck (201) and
+  a known deck (409) both end `owned`, and the codes route gave the UUID.
+  The PR body records the result.
+- `vp check` and `vp test` pass.
+
+### 11. keyforge-amasser — Add The Archivist CSV import to the engine
+
+- `src/scan/archivist.ts`: the CSV parser (quotes, `""`, `\r\n`), the
+  header check, the UUID order (`mv_id`, `deck_uuid`, then the codes route
+  at the MV pace), clones, the hash, history in time order, "Mark these
+  decks as mine" (on by default). No MV register calls.
+- Engine messages `IMPORT_PREVIEW` and `IMPORT_RUN`.
+
+Acceptance:
+
+- A test on the exact header; a changed header gives a clear error.
+- Tests: quoted fields, a clone with and without `mv_id`, an unmapped label
+  gives "label / position", the last row is the current slot.
+- A test asserts the request to kf.c holds hashes and UUIDs, no code.
+- `vp check` and `vp test` pass.
+
+### 12. keyforge.cards — Add the Archivist import page and the credit
+
+- File pick, the label-to-box mapping table, the slot preview, the run
+  with progress. Add The Archivist and jtrussell to the credits page.
+
+Acceptance:
+
+- `mage ui:check` passes; the page is checked in headless Chromium with a
+  fake engine and a sample CSV; the file is read only in the browser (no
+  upload in the network log).
+- The repo checks pass.
+
+### 13. keyforge-amasser — Add the Capacitor Android shell
+
+- `app/` as in ADR 0003: `package.json`, `capacitor.config.ts` with
+  `server.url` amasser.keyforge.cards, `vite.config.ts` with the alias to
+  `../src`, `src/fetch.ts` (`CapacitorHttp`), `src/kv.ts`
+  (`@capacitor/preferences`), `android/` in git.
+- The engine bundle ships in the APK and is injected into
+  amasser.keyforge.cards pages only, as `window.amasserEngine` (decision 2).
+- `vp run release:app <version>` sets the version and makes the commit.
+- `publish.yaml`: an Android job that builds a debug APK on pull requests
+  that change `app/` (artifact only, no release).
+
+Acceptance:
+
+- The CI job builds the APK; the user installs it and reports that the
+  scan page loads and finds the engine.
+- `versionCode` is `major * 10000 + minor * 100 + patch` (test).
+- `release:app` refuses an older version (test).
+- `vp check` and `vp test` pass.
+
+### 14. keyforge-amasser — Add the app sign-ins and the queue notification
+
+- MV sign-in WebView and `auth` cookie read from `CookieManager`; kf.c
+  sign-in WebView and `POST /api/extension/token`.
+- The foreground service "Amasser: syncing 12 of 20", or the fallback
+  notification if the user's screen-off test fails.
+
+Acceptance:
+
+- The user reports on a phone: MV sign-in works; a scan registers a deck;
+  the queue goes on with the screen off (or the fallback shows).
+- Tokens are only in native storage; no token in a WebView log.
+- `vp check` and `vp test` pass.
+
+### 15. keyforge.cards — Cache the scan page offline
+
+- A service worker for `/scan` and its assets. Scans queue offline and send
+  when the network returns.
+
+Acceptance:
+
+- In headless Chromium with the network off, `/scan` loads from the cache.
+- `mage ui:check` and the repo checks pass.
+
+### 16. infrastructure — Add the Android keystore keys to the amasser secret
+
+- Add `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`,
+  `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` to `secrets/amasser.sops.json`
+  with the value `unset`. The user makes the keystore, keeps a backup
+  outside GitHub, and fills the values with `sops`.
+
+Acceptance:
+
+- The sops file decrypts in CI and syncs to the `amasser` Secret Manager
+  secret; no real secret value is in the PR.
+- The repo checks pass.
+
+### 17. keyforge-amasser — Sign the APK in CI and publish app releases
+
+- The Android release job in `publish.yaml`: on a version change of
+  `app/package.json`, Java 21, Android SDK, `npx cap sync android`,
+  `./gradlew assembleRelease bundleRelease`, sign from the secret (stop
+  with a clear error on `unset`), `app-vX.Y.Z` release with the APK,
+  Discord post. Add `store/` with listing text and screenshots.
+
+Acceptance:
+
+- The job runs on `workflow_dispatch` on a branch build and fails with the
+  `unset` message before the user fills the keystore.
+- After the user fills it, a release commit makes an `app-v*` release with
+  a signed APK (`apksigner verify` in the job).
+- svu ignores `app-v*` tags (checked in the PR).
+- `vp check` and `vp test` pass.
+
+## Risks
+
+- MV may change the 409 texts: the status becomes `error`, and a test holds
+  the two known texts.
+- `GET /api/decks/codes/{CODE}/` and the register header are not verified;
+  the user verifies them in task 10.
+- The MV register rate limit is unknown; the 5 s pace and back-off are the
+  guard.
+- The phone tests (WebView MV sign-in, screen-off JS) need the user's phone.
+- Slot collisions between two devices; the user refiles.
