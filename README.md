@@ -45,7 +45,7 @@ Download the extension from the [Chrome Web Store](https://chromewebstore.google
 
 ## Code structure
 
-- `manifest.json`: Metadata about the extension, including permissions and script entrypoints.
+- `manifest.json`: The Chrome manifest: permissions and entrypoints. The background is a service worker only. `scripts/manifest.ts` makes the Firefox manifest (`background.scripts` only) when `vp run pack` builds `firefox/`.
 - `src/bg.ts`: The service worker. It routes the messages of the content scripts, opens the Sync page from the toolbar button, and starts the syncs.
 - `src/sync.ts`: The sync engine: one sync at a time, one AbortController, and the order of the work.
 - `src/store.ts`: The storage layout in `chrome.storage.local`, and the move from Amasser 1.
@@ -62,7 +62,7 @@ vp install
 vp run build   # bundles the scripts to dist/
 vp check       # format, lint and type checks
 vp test        # the tests
-vp run pack    # the zip for the browser stores
+vp run pack    # the zips for the stores: Chrome, and Firefox (firefox/ has its own manifest)
 ```
 
 Load the unpacked extension in Chrome: open `chrome://extensions`, turn on "Developer mode", click "Load unpacked", and pick this directory. After a new build, click the reload button of the extension.

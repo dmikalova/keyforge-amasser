@@ -65,9 +65,8 @@ jobs:
           vp test
           vp run pack
           git archive --format=zip -o "keyforge-amasser-$VERSION-source.zip" HEAD
-          # web-ext signs a folder, so give it the same files as the zip.
-          mkdir firefox
-          unzip -q "keyforge-amasser-$VERSION.zip" -d firefox
+          # web-ext signs the firefox/ folder that the pack made, with the
+          # Firefox manifest (background.scripts, no service worker).
 
       - name: GitHub Release
         if: steps.version.outputs.publish == 'true'
