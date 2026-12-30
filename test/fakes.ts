@@ -53,6 +53,8 @@ export type Handler = (c: Call) => { status?: number; json?: unknown } | undefin
 export class FakeFetch {
   calls: Call[] = [];
   handlers: Handler[] = [];
+  /** While set, each answer waits for it: a test holds a sync in its first call. */
+  hold: Promise<void> | null = null;
 
   on(
     method: string,
@@ -82,7 +84,8 @@ export class FakeFetch {
       if (a !== undefined) {
         // A 204 must have a null body.
         const body = a.json === undefined ? null : JSON.stringify(a.json);
-        return Promise.resolve(new Response(body, { status: a.status ?? 200 }));
+        const res = new Response(body, { status: a.status ?? 200 });
+        return this.hold === null ? Promise.resolve(res) : this.hold.then(() => res);
       }
     }
     return Promise.resolve(

@@ -367,6 +367,158 @@ describe("connecting keyforge.cards", () => {
   });
 });
 
+describe("a keyforge.cards connect during a sync", () => {
+  const tick = () => new Promise<void>((r) => setTimeout(r, 20));
+  const pending = async () => {
+    const r = rig();
+    // A migrated install: the old default "off" is stored, nothing was saved.
+    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    mvDecks(r.net, "u1", () => deckIds(2));
+    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
+    let release = () => {};
+    r.net.hold = new Promise<void>((res) => (release = res));
+    expect(r.engine.start("button")).toBe(true);
+    await tick();
+    return {
+      r,
+      release: () => {
+        r.net.hold = null;
+        release();
+      },
+    };
+  };
+  /** The flips that reached keyforge.cards: the distinct times of settings with the copy on. */
+  const flips = (r: ReturnType<typeof rig>) =>
+    new Set(
+      r.net.calls
+        .filter((c) => c.method === "PUT")
+        .map((c) => (c.body as { settings: Settings }).settings)
+        .filter((x) => x.targets.kfc)
+        .map((x) => x.updatedAt),
+    ).size;
+  const starts = (r: ReturnType<typeof rig>) =>
+    r.net.calls.filter((c) => c.method === "GET" && /\/decks\/\?page=/.test(c.url)).length;
+
+  it("waits for the sync, turns the copy on, and syncs again", async () => {
+    const { r, release } = await pending();
+    await r.engine.connectKfc(false);
+    expect(await r.engine.connectPending()).toBe(true);
+    expect((await r.store.settings()).targets.kfc).toBe(false);
+    release();
+    await tick();
+    await r.engine.wait();
+    await tick();
+    await r.engine.wait();
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(await r.engine.connectPending()).toBe(false);
+    expect(r.net.count("POST", /\/api\/amasser\/mine$/)).toBe(1);
+  });
+
+  it("makes one flip and one sync for a double connect", async () => {
+    const { r, release } = await pending();
+    await r.engine.connectKfc(false);
+    await r.engine.connectKfc(true);
+    release();
+    await tick();
+    await r.engine.wait();
+    await tick();
+    await r.engine.wait();
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(flips(r)).toBe(1);
+    expect(starts(r)).toBe(2);
+  });
+
+  it("keeps the connect when a wait rejects", async () => {
+    const { r, release } = await pending();
+    const wait = r.engine.wait.bind(r.engine);
+    let first = true;
+    r.engine.wait = () => {
+      if (first) {
+        first = false;
+        return Promise.reject(new Error("x"));
+      }
+      return wait();
+    };
+    await r.engine.connectKfc(false);
+    release();
+    await tick();
+    await wait();
+    await tick();
+    await wait();
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+  });
+
+  it("does not start a sync after a cancel, but still turns the copy on", async () => {
+    const { r, release } = await pending();
+    await r.engine.connectKfc(false);
+    await r.engine.dropConnect(false);
+    r.engine.cancel();
+    release();
+    await tick();
+    await r.engine.wait();
+    await tick();
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(starts(r)).toBe(1);
+    expect(r.engine.busy()).toBe(false);
+  });
+
+  it("does nothing after a reset, and starts no sync", async () => {
+    const { r, release } = await pending();
+    await r.engine.connectKfc(false);
+    r.engine.cancel();
+    release();
+    await r.engine.dropConnect(true, true);
+    await r.engine.wait();
+    await r.store.clear();
+    await tick();
+    expect(await r.engine.connectPending()).toBe(false);
+    expect((await r.store.settings()).updatedAt).toBe(0);
+    expect(r.engine.busy()).toBe(false);
+    expect(flips(r)).toBe(0);
+  });
+
+  it("finishes a connect from the marker after a worker restart", async () => {
+    const r = rig();
+    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    await r.store.setMeta("connect.pending", { known: false });
+    // A new worker has no memory of the click: the marker is all it has.
+    await r.engine.recoverConnect();
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(await r.engine.connectPending()).toBe(false);
+  });
+
+  it("keeps the copy on when a stale page saves settings while the connect waits", async () => {
+    const { r, release } = await pending();
+    await r.engine.connectKfc(false);
+    const kept = await r.engine.keepConnect({
+      ...defaults(),
+      targets: { dok: false, tco: false, kfc: false },
+    });
+    expect(kept.targets.kfc).toBe(true);
+    release();
+    await tick();
+    await r.engine.wait();
+  });
+});
+
 describe("tags without the DoK tier", () => {
   it("warns once and does not claim that all is synced", async () => {
     const r = rig();

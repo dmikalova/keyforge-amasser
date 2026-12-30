@@ -36,6 +36,9 @@ const accoladesKey = (a: Account): string => `accolades.kfc.${a.id}`;
 export const kfcOff =
   'keyforge.cards copy is off: turn on "Copy MV decks to KF Decks" in the settings';
 
+/** ConnectKey names the keyforge.cards connect that waits for a running sync. */
+const connectKey = "connect.pending";
+
 /** NotesKey names the time of the last notes sync. */
 const notesKey = "notes.last";
 
@@ -171,6 +174,14 @@ export class Engine {
   private firstKfc = false;
   /** Whether the running sync clears the done map of a keyforge.cards account. */
   private resyncKfc = false;
+  /** The deferred connect of this worker, if one waits for the running sync. */
+  private deferred: Promise<void> | null = null;
+  /** Reset and a removed account end a pending connect: its epoch changes. */
+  private epoch = 0;
+  /** A cancel keeps the connect but not the sync that follows it. */
+  private cancels = 0;
+  /** Whether a connect recovery runs now. */
+  private recovering = false;
 
   private readonly d: Deps;
   private readonly p: Pace;
@@ -314,6 +325,7 @@ export class Engine {
     this.accolades = new Map();
     this.noAccess = new Set();
     this.run = now();
+    await this.recoverConnect().catch(() => {});
     this.say(`sync start: ${reason}${only === "" ? "" : ` (${only})`}`, { step: "start" });
     this.d.notify(
       await store.setStatus({
@@ -885,6 +897,106 @@ export class Engine {
         step: "accolades",
       },
     );
+  }
+
+  /** ConnectPending tells whether a keyforge.cards connect still waits to run. */
+  async connectPending(): Promise<boolean> {
+    return (await this.d.store.meta<{ known: boolean }>(connectKey)) !== undefined;
+  }
+
+  /**
+   * KeepConnect returns settings from the page with the keyforge.cards copy
+   * on while a connect is pending: a page that opened before the connect
+   * sends the old "off", and the connect turns the copy on after the sync.
+   */
+  async keepConnect(s: Settings): Promise<Settings> {
+    return (await this.connectPending()) ? { ...s, targets: { ...s.targets, kfc: true } } : s;
+  }
+
+  /**
+   * ConnectKfc finishes a keyforge.cards connect. A running sync reads the
+   * settings once at its start and must not see them change, so a connect
+   * during a sync is kept as a marker in the storage (a stopped worker still
+   * finds it) and runs after the sync, which then runs again.
+   */
+  async connectKfc(known: boolean): Promise<void> {
+    if (!this.busy() && !(await this.connectPending())) {
+      await this.connectedKfc(known).catch(() => {});
+      return;
+    }
+    if (!(await this.connectPending())) {
+      await this.d.store.setMeta(connectKey, { known });
+    }
+    if (this.deferred !== null) {
+      return;
+    }
+    const epoch = this.epoch;
+    const cancels = this.cancels;
+    this.deferred = (async () => {
+      try {
+        while (this.busy()) {
+          await this.wait().catch(() => {});
+        }
+        if (this.epoch !== epoch) {
+          return;
+        }
+        await this.recoverConnect();
+        if (this.epoch === epoch && this.cancels === cancels) {
+          this.again("signin");
+        }
+      } catch {
+        this.d.log("keyforge.cards connect failed", {
+          site: "kfc",
+          step: "settings",
+          level: "warn",
+        });
+      } finally {
+        this.deferred = null;
+      }
+    })();
+  }
+
+  /**
+   * RecoverConnect runs the connect that a marker holds, then clears it. It
+   * runs at the start of a worker and of a sync, so a worker that stopped
+   * after the connect does not lose it.
+   */
+  async recoverConnect(): Promise<void> {
+    if (this.recovering) {
+      return;
+    }
+    const m = await this.d.store.meta<{ known: boolean }>(connectKey);
+    if (m === undefined) {
+      return;
+    }
+    this.recovering = true;
+    const epoch = this.epoch;
+    try {
+      await this.connectedKfc(m.known);
+      if (this.epoch === epoch) {
+        await this.d.store.removeMeta(connectKey);
+      }
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /**
+   * DropConnect is for a cancel (full false), which keeps the connect but
+   * not the sync after it, and for a reset or a removed account (full true),
+   * which end the connect. With settle, it returns when the deferred connect
+   * has ended: a reset needs that before it clears the store, and it has
+   * cancelled the running sync that the connect waits for.
+   */
+  async dropConnect(full: boolean, settle = false): Promise<void> {
+    this.cancels++;
+    if (full) {
+      this.epoch++;
+      await this.d.store.removeMeta(connectKey);
+    }
+    if (settle) {
+      await this.deferred?.catch(() => {});
+    }
   }
 
   /**

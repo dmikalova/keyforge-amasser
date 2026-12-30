@@ -148,6 +148,8 @@ export interface State {
   lastReport: ErrorReport | null;
   /** Whether the person granted Amasser the access of each optional site. */
   access: Record<"mv" | "dok" | "tco", boolean>;
+  /** Whether a keyforge.cards connect waits for the running sync: poll the state until it is false. */
+  connecting: boolean;
 }
 
 export const accountKey = (a: { site: Site; id: string }): string => `${a.site}:${a.id}`;

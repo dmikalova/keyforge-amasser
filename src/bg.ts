@@ -292,6 +292,7 @@ const init = async (): Promise<void> => {
   if (s.state === "running" && !engine.busy() && Date.now() - s.heartbeat > pace.stale) {
     await store.setStatus({ state: "idle", stage: "", error: "The sync stopped. Start it again." });
   }
+  await engine.recoverConnect().catch(() => {});
   await updateAlarm();
 };
 
@@ -382,6 +383,7 @@ const state = async (): Promise<State> => {
     reportsAllowed: await reportsAllowed(),
     lastReport: (await store.meta<ErrorReport>("lastReport")) ?? null,
     access: await accessAll(),
+    connecting: await engine.connectPending(),
   };
 };
 
@@ -448,7 +450,9 @@ const handle = async (r: Request): Promise<unknown> => {
     case "GET_STATE":
       return state();
     case "SET_SETTINGS": {
-      await store.setSettings({ ...normalize(r.settings), updatedAt: Date.now() });
+      await store.setSettings(
+        await engine.keepConnect({ ...normalize(r.settings), updatedAt: Date.now() }),
+      );
       await updateAlarm();
       if (!engine.busy()) {
         await engine.settingsSync().catch(() => {});
@@ -464,6 +468,7 @@ const handle = async (r: Request): Promise<unknown> => {
       return state();
     case "RESET": {
       engine.cancel();
+      await engine.dropConnect(true, true);
       await engine.wait().catch(() => {});
       for (const a of await store.accounts("kfc")) {
         await kfc.revoke(a.token).catch(() => {});
@@ -477,6 +482,7 @@ const handle = async (r: Request): Promise<unknown> => {
       return state();
     }
     case "SYNC_CANCEL": {
+      await engine.dropConnect(false);
       if (engine.busy()) {
         engine.cancel();
         return { cancelled: true };
@@ -489,6 +495,7 @@ const handle = async (r: Request): Promise<unknown> => {
     }
     case "REMOVE_ACCOUNT": {
       if (r.site === "kfc") {
+        await engine.dropConnect(true);
         const a = (await store.accounts("kfc")).find((x) => x.id === r.id);
         if (a !== undefined) {
           // A failed revoke still forgets the token. The account page can end the session.
@@ -519,19 +526,7 @@ const handle = async (r: Request): Promise<unknown> => {
         signedOut: false,
         seen: Date.now(),
       });
-      if (engine.busy()) {
-        // A sync runs with the settings that it read at its start, and the
-        // settings must not change under it: connect after it, then sync again.
-        void (async () => {
-          while (engine.busy()) {
-            await engine.wait();
-          }
-          await engine.connectedKfc(known).catch(() => {});
-          engine.again("signin");
-        })();
-      } else {
-        await engine.connectedKfc(known).catch(() => {});
-      }
+      await engine.connectKfc(known);
       return state();
     }
     case "AUTH_DOK":
