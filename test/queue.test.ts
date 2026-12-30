@@ -654,3 +654,23 @@ describe("Kfc.saveCopy", () => {
     expect((put?.body as { dirty?: boolean }).dirty).toBeUndefined();
   });
 });
+
+describe("Kfc.copies paging", () => {
+  it("follows next until the last page", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+        json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+      }))
+      .on("GET", /\/api\/amasser\/copies\?limit=500$/, () => ({
+        json: { copies: [{ copyId: "a", status: "owned" }], next: "a" },
+      }))
+      .on("GET", /\/api\/amasser\/copies\?limit=500&after=a$/, () => ({
+        json: { copies: [{ copyId: "b" }], next: null },
+      }));
+    const got = await new Kfc(net.fetch, Date.now, 1).copies("r");
+    expect(got.map((c) => c.copyId)).toEqual(["a", "b"]);
+    expect(got[1]?.history).toEqual([]);
+  });
+});

@@ -32,6 +32,25 @@ export interface KfcDeck {
 /** The most history rows of a copy that kf.c keeps. */
 export const copyHistory = 50;
 
+const parseCopy = (c: unknown): Copy => {
+  const o = obj(c);
+  const hash = str(o["hash"]);
+  return {
+    copyId: str(o["copyId"]),
+    hash: hash === "" ? null : hash,
+    deckId: str(o["deckId"]) || null,
+    slot: str(o["slot"]) || null,
+    status: str(o["status"]) || "owned",
+    clone: o["clone"] === true,
+    history: arr(o["history"]).map((h) => ({
+      at: typeof obj(h)["at"] === "number" ? (obj(h)["at"] as number) : 0,
+      slot: str(obj(h)["slot"]) || null,
+      status: str(obj(h)["status"]),
+    })),
+    dirty: false,
+  };
+};
+
 export class Kfc {
   private access: { token: string; until: number; refresh: string } | null = null;
 
@@ -189,27 +208,22 @@ export class Kfc {
     }
   }
 
-  /** Copies returns the copies of the user, with their slots and history. */
+  /** Copies returns all copies of the user, a page of 500 at a time. */
   async copies(refresh: string, signal?: AbortSignal): Promise<Copy[]> {
-    const r = obj(await this.api(refresh, "GET", "/api/amasser/copies", signal));
-    return arr(r["copies"]).map((c): Copy => {
-      const o = obj(c);
-      const hash = str(o["hash"]);
-      return {
-        copyId: str(o["copyId"]),
-        hash: hash === "" ? null : hash,
-        deckId: str(o["deckId"]) || null,
-        slot: str(o["slot"]) || null,
-        status: str(o["status"]) || "owned",
-        clone: o["clone"] === true,
-        history: arr(o["history"]).map((h) => ({
-          at: typeof obj(h)["at"] === "number" ? (obj(h)["at"] as number) : 0,
-          slot: str(obj(h)["slot"]) || null,
-          status: str(obj(h)["status"]),
-        })),
-        dirty: false,
-      };
-    });
+    const out: Copy[] = [];
+    let after = "";
+    for (let page = 0; page < 100; page++) {
+      const q = after === "" ? "?limit=500" : `?limit=500&after=${encodeURIComponent(after)}`;
+      const r = obj(await this.api(refresh, "GET", `/api/amasser/copies${q}`, signal));
+      for (const c of arr(r["copies"])) {
+        out.push(parseCopy(c));
+      }
+      after = str(r["next"]);
+      if (after === "") {
+        break;
+      }
+    }
+    return out;
   }
 
   /** SaveCopy creates or updates a copy. A write appends a history row. */
