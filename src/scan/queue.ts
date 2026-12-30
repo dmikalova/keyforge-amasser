@@ -318,9 +318,11 @@ export class ScanQueue {
     this.entries.push(entry);
     this.prune();
     await this.save();
+    // The answer is the item as the user queued it, before the loop starts on it.
+    const queued = { ...item };
     this.paused = false;
     this.kick();
-    return { ...item };
+    return queued;
   }
 
   // Place gives the scan its copy and its slot. A deck that has a slot keeps it

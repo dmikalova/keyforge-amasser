@@ -581,3 +581,12 @@ describe("desktop engine", () => {
     expect(seen.length).toBeGreaterThan(0);
   });
 });
+
+describe("scan answer", () => {
+  it("says queued, not working, for a new scan", async () => {
+    const w = world((c) => created(c));
+    const item = await w.make().scan(codeN(1), add);
+    expect(item.status).toBe("queued");
+    expect(item.slot).toBe("B100");
+  });
+});
