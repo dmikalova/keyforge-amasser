@@ -169,6 +169,8 @@ export class Engine {
   private sent = 0;
   /** Whether the keyforge.cards account had no done map before the running sync. */
   private firstKfc = false;
+  /** Whether the running sync clears the done map of a keyforge.cards account. */
+  private resyncKfc = false;
 
   private readonly d: Deps;
   private readonly p: Pace;
@@ -308,6 +310,7 @@ export class Engine {
     this.problems = false;
     this.sent = 0;
     this.firstKfc = false;
+    this.resyncKfc = false;
     this.accolades = new Map();
     this.noAccess = new Set();
     this.run = now();
@@ -340,9 +343,25 @@ export class Engine {
           await this.each(a, signal, () => this.mvAccount(a, signal));
         }
       }
+      if (
+        (await store.accounts("mv")).length === 0 &&
+        (await store.mvDecks(legacy)).length === 0 &&
+        (await this.reach("mv"))
+      ) {
+        this.say("No Master Vault account: sign in to Master Vault and sync again.", {
+          site: "mv",
+          step: "decks",
+          level: "warn",
+        });
+      }
       for (const t of targets) {
-        if (t === "kfc" && !settings.targets.kfc && (await store.accounts("kfc")).length > 0) {
-          this.say(kfcOff, { site: "kfc", step: "mine", level: "warn" });
+        if (t === "kfc" && !settings.targets.kfc) {
+          // An account that signed in after the start has no part in this run, and
+          // the settings may have changed since: read them again.
+          const fresh = (await store.accounts("kfc")).filter((x) => x.seen <= this.run);
+          if (fresh.length > 0 && !(await store.settings()).targets.kfc) {
+            this.say(kfcOff, { site: "kfc", step: "mine", level: "warn" });
+          }
         }
         if (!settings.targets[t] || !(await this.reach(t))) {
           continue;
@@ -397,9 +416,11 @@ export class Engine {
         ...(this.sent === 0
           ? []
           : [
-              this.firstKfc
-                ? `first sync: sent ${this.sent} decks to ${siteNames.kfc}`
-                : `sent ${this.sent} to ${siteNames.kfc}`,
+              this.resyncKfc
+                ? `resync: sent ${this.sent} decks to ${siteNames.kfc}`
+                : this.firstKfc
+                  ? `first sync: sent ${this.sent} decks to ${siteNames.kfc}`
+                  : `sent ${this.sent} to ${siteNames.kfc}`,
             ]),
         ...(nothing ? ["everything is already synced"] : []),
         ...(this.errors.length === 0 ? [] : [`${this.errors.length} errors`]),
@@ -432,6 +453,7 @@ export class Engine {
       return;
     }
     if (a.site === "kfc") {
+      this.resyncKfc = true;
       await store.unmarkDone("kfc", a.id, Object.keys(await store.done("kfc", a.id)));
     } else {
       await store.removeMeta(libraryKey(a.site, a));
@@ -801,7 +823,7 @@ export class Engine {
     const { store, kfc } = this.d;
     const done = await store.done("kfc", a.id);
     const todo = want.filter((id) => done[id] === undefined);
-    this.firstKfc = Object.keys(done).length === 0;
+    this.firstKfc = !this.resyncKfc && Object.keys(done).length === 0;
     this.say(`${siteNames.kfc} ${a.username}: ${want.length} decks wanted, ${todo.length} to add`, {
       site: "kfc",
       account: a.username,
@@ -871,9 +893,17 @@ export class Engine {
    * copy turned on: the stored "off" is then the old default, not a choice.
    */
   async connectedKfc(known: boolean): Promise<void> {
-    await this.settingsSync();
+    const read = await this.settingsSync();
+    // Turn the copy on only after a read of the account: a failed read says
+    // nothing about the settings that another browser kept there.
+    if (read === null || (read.remote !== null && read.remote.updatedAt !== 0)) {
+      return;
+    }
     const local = await this.d.store.settings();
     if (known || local.updatedAt !== 0 || local.targets.kfc) {
+      return;
+    }
+    if (!(await this.d.store.accounts("kfc")).some((x) => !x.signedOut)) {
       return;
     }
     await this.d.store.setSettings({
@@ -886,13 +916,15 @@ export class Engine {
 
   /**
    * SettingsSync keeps the settings the same in the extension and on the
-   * keyforge.cards account: the later change wins.
+   * keyforge.cards account: the later change wins. It returns the settings
+   * that the account kept (null for none), or null if it did not read them.
+   * Only a sync (with a signal) adds a sign-out to the errors of its run.
    */
-  async settingsSync(signal?: AbortSignal): Promise<void> {
+  async settingsSync(signal?: AbortSignal): Promise<{ remote: Settings | null } | null> {
     const { store, kfc } = this.d;
     const a = (await store.accounts("kfc")).find((x) => !x.signedOut);
     if (a === undefined) {
-      return;
+      return null;
     }
     try {
       const local = await store.settings();
@@ -902,16 +934,19 @@ export class Engine {
       } else if (remote === null || local.updatedAt > remote.updatedAt) {
         await kfc.setSettings(a.token, local, signal);
       }
+      return { remote };
     } catch (e) {
       if (e instanceof AuthError) {
         await store.signOut("kfc", a.id, a.token);
-        this.fail(`${siteNames.kfc} ${a.username}: sign in again`, {
-          site: "kfc",
-          account: a.username,
-          step: "settings",
-          ...errorFields(e),
-        });
-        return;
+        if (signal !== undefined) {
+          this.fail(`${siteNames.kfc} ${a.username}: sign in again`, {
+            site: "kfc",
+            account: a.username,
+            step: "settings",
+            ...errorFields(e),
+          });
+        }
+        return null;
       }
       throw e;
     }
@@ -967,6 +1002,14 @@ export class Engine {
           throw e;
         }
         tagNames = null;
+        this.say(
+          `Tags: ${siteNames.dok} refused them (they need a Patreon tier), so they stay as they are.`,
+          {
+            site: "dok",
+            step: "notes",
+            level: "warn",
+          },
+        );
       }
     const kfcDecks = new Map((await kfc.notes(ka.token, signal)).map((d) => [d.id, d]));
     const ids = new Set([

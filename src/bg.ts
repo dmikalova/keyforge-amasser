@@ -519,7 +519,19 @@ const handle = async (r: Request): Promise<unknown> => {
         signedOut: false,
         seen: Date.now(),
       });
-      await engine.connectedKfc(known).catch(() => {});
+      if (engine.busy()) {
+        // A sync runs with the settings that it read at its start, and the
+        // settings must not change under it: connect after it, then sync again.
+        void (async () => {
+          while (engine.busy()) {
+            await engine.wait();
+          }
+          await engine.connectedKfc(known).catch(() => {});
+          engine.again("signin");
+        })();
+      } else {
+        await engine.connectedKfc(known).catch(() => {});
+      }
       return state();
     }
     case "AUTH_DOK":

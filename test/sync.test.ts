@@ -323,6 +323,32 @@ describe("connecting keyforge.cards", () => {
     expect(puts(r).some((x) => x.targets.kfc)).toBe(false);
   });
 
+  it("changes nothing when the read of the settings fails with a sign-out", async () => {
+    const r = rig();
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({ status: 401 }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    await r.engine.connectedKfc(false);
+    const s = await r.store.settings();
+    expect(s.targets.kfc).toBe(false);
+    expect(s.updatedAt).toBe(0);
+    expect(puts(r)).toEqual([]);
+    expect((await r.store.accounts("kfc"))[0]?.signedOut).toBe(true);
+  });
+
+  it("never overwrites settings that the account kept with a time", async () => {
+    const remote = { ...defaults(), updatedAt: 99 };
+    remote.targets.kfc = false;
+    remote.targets.dok = true;
+    const r = rigWith(remote);
+    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    await r.engine.connectedKfc(false);
+    expect(puts(r)).toEqual([]);
+    expect((await r.store.settings()).targets.dok).toBe(true);
+  });
+
   it("does not flip an account that was connected before or a saved choice", async () => {
     for (const [known, updatedAt] of [
       [true, 0],
@@ -338,6 +364,42 @@ describe("connecting keyforge.cards", () => {
       await r.engine.connectedKfc(known);
       expect((await r.store.settings()).targets.kfc).toBe(false);
     }
+  });
+});
+
+describe("tags without the DoK tier", () => {
+  it("warns once and does not claim that all is synced", async () => {
+    const r = rig();
+    await withSettings(r, (s) => {
+      s.notes.tags = true;
+      s.targets.kfc = true;
+    });
+    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
+    await r.store.putAccount(account({ site: "dok", id: "amy" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1" }));
+    await r.store.addSiteIds("dok", "amy", { a: "1" });
+    mvDecks(r.net, "u1", () => ["a"]);
+    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", user: { id: "k1" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
+    r.net.on("GET", "https://decksofkeyforge.com/api/tags/secured/my-tags", () => ({
+      status: 401,
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/notes", () => ({
+      json: { decks: [] },
+    }));
+    await run(r);
+    await r.store.clearLog();
+    await run(r);
+    const log = await r.store.log();
+    expect(log.filter((e) => e.level === "warn" && e.step === "notes")).toHaveLength(1);
+    expect(log.find((e) => e.step === "end")?.text).not.toContain("already synced");
   });
 });
 
@@ -446,6 +508,61 @@ describe("the end of a sync", () => {
     await run(r);
     expect(r.net.count("POST", /\/api\/amasser\/unmine$/)).toBe(1);
     expect(await end(r)).not.toContain("already synced");
+  });
+
+  it("does not warn about an account that signed in after the run started", async () => {
+    const r = await rigKfc((s) => (s.targets.kfc = false));
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh", seen: 1e12 }));
+    await run(r);
+    expect((await r.store.log()).some((e) => e.text === kfcOff)).toBe(false);
+  });
+
+  it("does not warn when the settings turned the copy on during the run", async () => {
+    const r = await rigKfc((s) => (s.targets.kfc = false));
+    // The person turns the copy on after the run read its settings.
+    r.net.handlers.length = 0;
+    mvDecks(r.net, "u1", () => {
+      void r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: true } });
+      return deckIds(3);
+    });
+    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("POST", mine, () => ({ status: 204 }));
+    await run(r);
+    expect((await r.store.log()).some((e) => e.text === kfcOff)).toBe(false);
+  });
+
+  it("does not say it when MV has no access and only keyforge.cards is connected", async () => {
+    const r = await rigKfc();
+    await r.store.removeAccount("mv", "u1");
+    r.noAccess.add("mv");
+    await run(r);
+    expect(await end(r)).not.toContain("already synced");
+    expect((await r.store.log()).some((e) => e.level === "warn")).toBe(true);
+  });
+
+  it("warns when MV has access but no account and no sign-in", async () => {
+    const r = await rigKfc();
+    await r.store.removeAccount("mv", "u1");
+    await run(r);
+    expect(await end(r)).not.toContain("already synced");
+    const text = (await r.store.log()).map((e) => e.text).join("\n");
+    expect(text).toContain("No Master Vault account");
+  });
+
+  it("calls a keyforge.cards resync a resync, not a first sync", async () => {
+    const r = await rigKfc();
+    await run(r);
+    await r.store.clearLog();
+    expect(r.engine.start("button", "kfc:k1")).toBe(true);
+    await r.engine.wait();
+    expect(await end(r)).toMatch(/; resync: sent 3 decks to keyforge.cards$/);
   });
 
   it("warns once a run when a connected keyforge.cards account is off", async () => {
