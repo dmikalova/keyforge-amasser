@@ -183,6 +183,10 @@ export class ScanQueue {
   private gen = 0;
   /** The copies that a push to kf.c carries now. */
   private readonly inflight = new Set<string>();
+  /** The copies that a placing or a link works on: a sync leaves them alone. */
+  private readonly busy = new Set<string>();
+  /** The scans that are being placed now. */
+  private readonly placing = new Set<Entry>();
   /** The last layout text and its boxes, so that a push does not parse it again. */
   private parsed: { text: string; boxes: Box[] | null } | null = null;
   private state: State = idle();
@@ -197,10 +201,21 @@ export class ScanQueue {
     this.d = d;
   }
 
-  /** Load reads the queue from the storage and goes on with it. */
+  /**
+   * Load reads the queue from the storage and goes on with it. A scan that
+   * cannot be placed now stays stored and unplaced, and the next scan tries
+   * it again: one failure must not make every later call fail.
+   */
   load(): Promise<void> {
     this.loaded ??= (async () => {
-      const got = await this.d.kv.get(Object.values(key));
+      let got: Record<string, unknown>;
+      try {
+        got = await this.d.kv.get(Object.values(key));
+      } catch (e) {
+        // Nothing was read: try again at the next call, and never write an empty queue.
+        this.loaded = null;
+        throw e;
+      }
       const q = got[key.queue];
       this.entries = Array.isArray(q) ? (q as Entry[]) : [];
       for (const e of this.entries) {
@@ -211,18 +226,50 @@ export class ScanQueue {
       const c = got[key.copies];
       this.copies = new Map(Array.isArray(c) ? (c as Copy[]).map((x) => [x.copyId, x]) : []);
       this.state = { ...idle(), ...(got[key.state] as Partial<State> | undefined) };
-      // A scan that was stored before its copy and slot were placed (the worker stopped).
-      const waiting = this.entries.filter((e) => e.placed === false);
-      for (const e of waiting) {
-        await this.exclusive(() => this.place(e, e.code === null ? null : e.copyId));
-        delete e.placed;
-      }
-      if (waiting.length > 0) {
-        await this.save();
-      }
+      await this.placeWaiting();
       this.kick();
     })();
     return this.loaded;
+  }
+
+  /**
+   * PlaceWaiting places the scans that were stored before their copy and slot
+   * were placed (the worker stopped, or a place failed). A scan that already
+   * has the slot on its copy keeps it: it is not picked again.
+   */
+  private async placeWaiting(): Promise<void> {
+    let changed = false;
+    for (const e of this.entries.filter((x) => x.placed === false && !this.placing.has(x))) {
+      try {
+        const copy = this.copies.get(e.copyId);
+        if (e.item.slot !== null && copy !== undefined && copy.slot === e.item.slot) {
+          if (copy.dirty) {
+            await this.push(copy);
+          }
+        } else {
+          const hash = e.code === null ? null : await codeHash(e.code);
+          await this.placeEntry(e, hash);
+        }
+        delete e.placed;
+        changed = true;
+      } catch {
+        this.paused = true;
+        this.state.banner = "A scan could not be filed yet: scan again to retry";
+      }
+    }
+    if (changed) {
+      await this.save().catch(() => undefined);
+    }
+  }
+
+  /** PlaceEntry places a scan under the lock. */
+  private async placeEntry(e: Entry, hash: string | null): Promise<void> {
+    this.placing.add(e);
+    try {
+      await this.exclusive(() => this.place(e, hash));
+    } finally {
+      this.placing.delete(e);
+    }
   }
 
   private async save(): Promise<void> {
@@ -354,6 +401,8 @@ export class ScanQueue {
   async scan(text: string, opts: ScanOpts): Promise<ScanItem> {
     await this.load();
     this.autoSync();
+    // The scans that could not be placed before get another try.
+    await this.placeWaiting();
     const p = parseScan(text);
     this.state.banner = "";
     const item: ScanItem = {
@@ -400,8 +449,15 @@ export class ScanQueue {
     // Store the scan before it waits for its place: a worker that stops keeps it.
     entry.placed = false;
     this.entries.push(entry);
-    await this.save();
-    await this.exclusive(() => this.place(entry, hash));
+    try {
+      await this.save();
+      await this.placeEntry(entry, hash);
+    } catch (err) {
+      // No stuck scan: take it out, with its code, and tell the caller.
+      this.entries = this.entries.filter((x) => x !== entry);
+      await this.save().catch(() => undefined);
+      throw err;
+    }
     delete entry.placed;
     this.prune();
     await this.save();
@@ -415,6 +471,7 @@ export class ScanQueue {
   // Place gives the scan its copy and its slot. A deck that has a slot keeps it
   // in Add mode. Refile keeps the old slot out of the pick, so the new slot differs.
   private async place(e: Entry, hash: string | null): Promise<void> {
+    const gen = this.gen;
     const same = e.clone ? undefined : this.find(e.deckId, e.copyId);
     let copy = (hash === null ? undefined : this.byHash(hash)) ?? this.copies.get(e.copyId) ?? same;
     if (copy === undefined) {
@@ -434,6 +491,15 @@ export class ScanQueue {
     }
     e.copyId = copy.copyId;
     e.item.copyId = copy.copyId;
+    this.busy.add(copy.copyId);
+    try {
+      await this.fill(e, copy, hash, gen);
+    } finally {
+      this.busy.delete(copy.copyId);
+    }
+  }
+
+  private async fill(e: Entry, copy: Copy, hash: string | null, gen: number): Promise<void> {
     // A clone that is already linked has its deck: the page must not ask again.
     if (e.item.deckId === null && copy.deckId !== null) {
       e.item.deckId = copy.deckId;
@@ -447,6 +513,14 @@ export class ScanQueue {
       return;
     }
     const slot = await this.pick(e, copy);
+    if (gen !== this.gen) {
+      // The copies were forgotten while the slot was picked: start again on the new ones.
+      this.copies.delete(copy.copyId);
+      this.state.lastSlot = null;
+      this.state.banner = "";
+      await this.place(e, hash);
+      return;
+    }
     if (slot === null) {
       return;
     }
@@ -616,6 +690,19 @@ export class ScanQueue {
     if (copy.deckId !== null) {
       throw new Error("This clone is already linked");
     }
+    this.busy.add(copyId);
+    try {
+      await this.link(copy, copyId, to);
+    } finally {
+      this.busy.delete(copyId);
+    }
+  }
+
+  private async link(
+    copy: Copy,
+    copyId: string,
+    to: { code: string } | { deckId: string },
+  ): Promise<void> {
     let deckId: string | null;
     if ("deckId" in to) {
       deckId = to.deckId;
@@ -695,6 +782,7 @@ export class ScanQueue {
       c !== undefined &&
       !c.dirty &&
       !this.inflight.has(c.copyId) &&
+      !this.busy.has(c.copyId) &&
       before.get(c.copyId) === this.fp(c);
     const there = new Set(remote.map((c) => c.copyId));
     for (const id of synced) {
@@ -709,8 +797,13 @@ export class ScanQueue {
         continue;
       }
       // A copy that is new here since the read began, or that changed, keeps its own state.
-      if (mine === undefined ? !before.has(c.copyId) : unchanged(mine)) {
-        this.copies.set(c.copyId, { ...c, dirty: false, synced: true });
+      if (mine === undefined) {
+        if (!before.has(c.copyId)) {
+          this.copies.set(c.copyId, { ...c, dirty: false, synced: true });
+        }
+      } else if (unchanged(mine)) {
+        // In place: a placing or a link holds this object across its waits.
+        Object.assign(mine, { ...c, dirty: false, synced: true });
       }
     }
     await this.save();

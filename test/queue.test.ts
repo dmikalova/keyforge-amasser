@@ -36,6 +36,10 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
   /** Fail makes the copies read of kf.c throw, like a short or failed read. */
   const copiesFail = { on: false };
   /** The copies read: it can wait on a gate (and answer what kf.c had before), or hang until aborted. */
+  /** While set, a save to kf.c waits for it. */
+  const saveGate: { p: Promise<void> | null } = { p: null };
+  /** The next `n` reads of the settings fail. */
+  const settingsFail = { n: 0 };
   const copiesMode: { gate: Promise<void> | null; hang: boolean } = { gate: null, hang: false };
   const mv: MvScan = {
     register: (_t, code) => {
@@ -84,9 +88,9 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       saved.delete(id);
       return Promise.resolve();
     }),
-    saveCopy: spy((c: Copy) => {
+    saveCopy: spy(async (c: Copy) => {
+      await saveGate.p;
       saved.set(c.copyId, structuredClone(c));
-      return Promise.resolve();
     }),
   };
   const settings: ScanSettings = { layout, fillGaps: false };
@@ -97,7 +101,13 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       mv,
       kfc,
       token: () => Promise.resolve(tokenOk.on ? "tok" : null),
-      settings: () => Promise.resolve(settings),
+      settings: () => {
+        if (settingsFail.n > 0) {
+          settingsFail.n--;
+          return Promise.reject(new Error("settings"));
+        }
+        return Promise.resolve(settings);
+      },
       syncBudgetMs: 200,
       now: () => t,
       sleep: (ms) => {
@@ -116,6 +126,8 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
     takenGate,
     copiesFail,
     copiesMode,
+    saveGate,
+    settingsFail,
     advance,
     mv,
     mvCalls,
@@ -1260,5 +1272,141 @@ describe("sync that does not block the scans", () => {
     await expect(kfc.saveCopy("r", copy)).rejects.toThrow();
     await expect(kfc.deleteCopy("r", "abc")).rejects.toThrow();
     expect(Date.now() - t).toBeLessThan(1000);
+  });
+});
+
+describe("placing and the sync", () => {
+  const refile: ScanOpts = { mode: "refile", fileAway: true };
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+
+  it("ends with one slot when a sync merges while a refile waits in its pick", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.allCopies()[0]?.slot).toBe("B100");
+    let release = () => {};
+    w.takenGate.p = new Promise<void>((r) => (release = r));
+    const again = q.scan(codeN(1), refile);
+    await tick();
+    // The sync reads kf.c and merges while the refile waits for its ranges.
+    await q.sync();
+    w.takenGate.p = null;
+    release();
+    const item = await again;
+    await q.idle();
+    const copies = q.allCopies();
+    expect(copies).toHaveLength(1);
+    expect(copies[0]?.slot).toBe("B101");
+    expect([...w.saved.values()].map((c) => c.slot)).toEqual(["B101"]);
+    expect(q.queue().find((i) => i.id === item.id)?.slot).toBe("B101");
+    // B101 is in use: the next deck does not get it.
+    const next = await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue().find((i) => i.id === next.id)?.slot).toBe("B102");
+  });
+
+  it("keeps the slot of a half-placed refile after a restart", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    // The refile has its slot, and its push waits for kf.c: the worker stops here.
+    w.saveGate.p = new Promise<void>(() => {});
+    void q.scan(codeN(1), refile);
+    await tick();
+    await q.retryAll();
+    const stored = (await w.kv.get(["scan.queue"]))["scan.queue"] as {
+      placed?: boolean;
+      item: { slot: string | null };
+    }[];
+    expect(stored.at(-1)?.placed).toBe(false);
+    expect(stored.at(-1)?.item.slot).toBe("B101");
+    w.saveGate.p = null;
+    const q2 = w.make();
+    await q2.load();
+    await q2.idle();
+    const rows = q2.queue();
+    expect(rows.at(-1)?.slot).toBe("B101");
+    expect(q2.allCopies()).toHaveLength(1);
+    expect(q2.allCopies()[0]?.slot).toBe("B101");
+    expect([...w.saved.values()][0]?.slot).toBe("B101");
+  });
+
+  it("does not poison the queue when a stored scan cannot be placed on load", async () => {
+    const w = world((c) => created(c));
+    w.takenGate.p = new Promise<void>(() => {});
+    const q = w.make();
+    void q.scan(codeN(1), add);
+    await tick();
+    w.takenGate.p = null;
+    w.settingsFail.n = 1;
+    const q2 = w.make();
+    await expect(q2.load()).resolves.toBeUndefined();
+    expect(q2.queue()[0]?.status).toBe("queued");
+    expect(q2.status().banner).toContain("could not be filed");
+    // A later scan works, and the stored one gets its place again.
+    await q2.scan(codeN(2), add);
+    await q2.idle();
+    expect(q2.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
+    await expect(q2.sync()).resolves.toBeUndefined();
+  });
+
+  it("does not push a copy of the old account when the copies are forgotten in the pick", async () => {
+    const w = world((c) => created(c));
+    let release = () => {};
+    w.takenGate.p = new Promise<void>((r) => (release = r));
+    const q = w.make();
+    const pending = q.scan(codeN(1), add);
+    await tick();
+    await q.forgetCopies();
+    w.takenGate.p = null;
+    release();
+    await pending;
+    await q.idle();
+    expect(q.allCopies()).toHaveLength(1);
+    expect(q.allCopies()[0]?.slot).toBe("B100");
+    expect(w.saved.size).toBe(1);
+  });
+
+  it("leaves no stuck scan when the place throws", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.load();
+    w.settingsFail.n = 1;
+    await expect(q.scan(codeN(1), add)).rejects.toThrow();
+    expect(q.queue()).toHaveLength(0);
+    expect(q.status().left).toBe(0);
+    const stored = (await w.kv.get(["scan.queue"]))["scan.queue"] as unknown[];
+    expect(stored).toHaveLength(0);
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue().map((i) => i.status)).toEqual(["owned"]);
+  });
+
+  it("does not let a sync prune or replace a clone that a link works on", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    const c = await q.scan(`C-${codeN(9)}`, add);
+    await q.idle();
+    const clone = q.allCopies().find((x) => x.clone) as Copy;
+    expect(clone.copyId).toBe(c.copyId);
+    let release = () => {};
+    w.takenGate.p = null;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = w.mv.deckIdForCode.bind(w.mv);
+    w.mv.deckIdForCode = async (code) => {
+      await gate;
+      return real(code);
+    };
+    // Make the link slow (it asks MV), sync meanwhile, then let it finish.
+    w.known.clear();
+    const linking = q.linkClone(clone.copyId, { code: codeN(5) });
+    await tick();
+    await q.sync();
+    release();
+    await linking;
+    expect(q.allCopies().find((x) => x.copyId === clone.copyId)?.deckId).not.toBeNull();
   });
 });
