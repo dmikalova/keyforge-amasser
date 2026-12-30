@@ -1612,3 +1612,57 @@ describe("quick scans, reset and a new account", () => {
     expect(q.allCopies().find((x) => x.copyId === clone.copyId)?.deckId).not.toBeNull();
   });
 });
+
+describe("a layout made by the editor (JSON, version 2)", () => {
+  // The exact layout of the report: A..C with 1..6, capacity 100.
+  const editor =
+    '{"v":2,"groups":[{"primary":{"kind":"letters","from":"A","to":"C"},"secondary":{"from":1,"to":6},"capacity":100}]}';
+
+  it("files in append, fill gaps and reserved-box modes without a layout error", async () => {
+    const modes: [string, ScanOpts, boolean][] = [
+      ["append", add, false],
+      ["fillGaps", add, true],
+      ["reserved", { ...add, reservedBox: "B3" }, false],
+    ];
+    for (const [name, opts, fillGaps] of modes) {
+      const w = world((c) => created(c));
+      w.settings.layout = editor;
+      w.settings.fillGaps = fillGaps;
+      const q = w.make();
+      const a = await q.scan(codeN(1), opts);
+      const b = await q.scan(codeN(2), opts);
+      await q.idle();
+      const rows = q.queue();
+      expect(rows.map((r) => r.message).join("")).not.toContain("Fix the box layout");
+      const slots = [a, b].map((x) => rows.find((r) => r.id === x.id)?.slot);
+      expect(slots).toEqual(name === "reserved" ? ["B300", "B301"] : ["A100", "A101"]);
+    }
+  });
+
+  it("reads the same layout in the scan settings of the engine", async () => {
+    const { parseScanSettings } = await import("../src/engine/scan.ts");
+    expect(parseScanSettings({ layout: editor, fillGaps: false }).layout).toBe(editor);
+    expect(parseLayout(editor).errors).toBeUndefined();
+    expect(parseLayout(editor).boxes).toHaveLength(18);
+  });
+
+  it("never dumps a whole layout into a message", async () => {
+    const w = world((c) => created(c));
+    // Old text parser fed with a JSON text: a short message, not the layout.
+    const l = parseLayout("1 " + editor.replace(/^\{/, "x").repeat(3));
+    expect((l.errors?.[0]?.message ?? "").length).toBeLessThan(120);
+    // A bad JSON layout names its group.
+    const bad = parseLayout(
+      '{"v":2,"groups":[{"primary":{"kind":"letters","from":"A","to":"A"},"capacity":0}]}',
+    );
+    expect(bad.errors?.[0]?.message).toMatch(/^group 1: /);
+    w.settings.layout =
+      '{"v":2,"groups":[{"primary":{"kind":"letters","from":"A","to":"A"},"capacity":0}]}';
+    const q = w.make();
+    const item = await q.scan(codeN(1), add);
+    await q.idle();
+    const msg = q.queue().find((i) => i.id === item.id)?.message ?? "";
+    expect(msg).toContain("Fix the box layout: group 1:");
+    expect(msg.length).toBeLessThanOrEqual(200);
+  });
+});

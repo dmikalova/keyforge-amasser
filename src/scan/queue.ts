@@ -589,7 +589,7 @@ export class ScanQueue {
     }
     const layout = parseLayout(s.layout);
     if (layout.boxes === undefined) {
-      e.item.message = `Fix the box layout: ${layout.errors[0]?.message ?? ""}`;
+      e.item.message = `Fix the box layout: ${layout.errors[0]?.message ?? ""}`.slice(0, 200);
       return null;
     }
     // A refile frees the slot that the copy had: kf.c moves it on the next write.

@@ -139,6 +139,9 @@ const letterStr = (n: number, len: number): string => {
   return s;
 };
 
+/** Shown shortens text of the user in a message: a whole layout must never be dumped in it. */
+const shown = (t: string): string => (t.length > 24 ? `${t.slice(0, 24)}…` : t);
+
 const pad = (n: number, width: number): string => String(n).padStart(width, "0");
 
 /** Width is the number of digits of a position: the digits of capacity - 1, at least 2. */
@@ -450,24 +453,24 @@ const readText = (text: string): TextRead => {
     const [range = "", cap, ...flags] = body.split(/\s+/);
     const ends = range.toUpperCase().split("-");
     if (ends.length > 2) {
-      err(`"${range}" is not a box or a range of boxes`);
+      err(`"${shown(range)}" is not a box or a range of boxes`);
       continue;
     }
     const a = idRe.exec(ends[0] ?? "");
     const b = ends.length === 2 ? idRe.exec(ends[1] ?? "") : a;
     if (a === null || b === null) {
-      err(`"${range}" is not a box ID: use letters and a number, for example B2 or D1-D6`);
+      err(`"${shown(range)}" is not a box ID: use letters and a number, for example B2 or D1-D6`);
       continue;
     }
     const letters = a[1] ?? "";
     const from = Number(a[2]);
     const to = Number(b[2]);
     if (b[1] !== letters) {
-      err(`a range needs the same letters on both ends, not "${range}"`);
+      err(`a range needs the same letters on both ends, not "${shown(range)}"`);
       continue;
     }
     if (to < from) {
-      err(`the range "${range}" goes down`);
+      err(`the range "${shown(range)}" goes down`);
       continue;
     }
     if (cap === undefined || !/^\d+$/.test(cap) || Number(cap) < 1 || Number(cap) > maxCapacity) {
@@ -476,7 +479,7 @@ const readText = (text: string): TextRead => {
     }
     const bad = flags.find((f) => f.toLowerCase() !== "reserved");
     if (bad !== undefined) {
-      err(`unknown flag "${bad}": the only flag is reserved`);
+      err(`unknown flag "${shown(bad)}": the only flag is reserved`);
       continue;
     }
     if (count + (to - from + 1) > maxBoxes) {
@@ -554,7 +557,16 @@ export const parseLayout = (text: string): Layout => {
     return { errors: [{ line: 0, message: "the layout is not valid JSON" }] };
   }
   const r = readSpec(v);
-  return "errors" in r ? { errors: r.errors } : compile(r.spec);
+  const l = "errors" in r ? { errors: r.errors } : compile(r.spec);
+  if (l.errors === undefined) {
+    return l;
+  }
+  // The line of a JSON layout is the number of its group.
+  return {
+    errors: l.errors.map((e) =>
+      e.line > 0 ? { ...e, message: `group ${e.line}: ${e.message}` } : e,
+    ),
+  };
 };
 
 /** The taken positions of each box (by box ID) as sorted ranges, both ends included. */
