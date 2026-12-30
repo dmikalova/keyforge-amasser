@@ -113,6 +113,7 @@ export type Request =
   | { type: "SCAN_RETRY"; id: string }
   | { type: "SCAN_RETRY_ALL" }
   | { type: "SCAN_DISMISS"; id: string }
+  | { type: "SCAN_DISMISS_ALL" }
   | { type: "SCAN_STATUS" }
   | { type: "SCAN_SETTINGS"; settings?: unknown }
   | { type: "CLONE_LINK"; copyId: string; to: unknown }

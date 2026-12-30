@@ -44,6 +44,7 @@ export const desktopEngine = (
   queue: () => Promise.resolve(q.queue()),
   retry: async (id) => q.retry(text(id, 32)),
   retryAll: () => q.retryAll(),
+  dismissAll: () => q.dismissAll(),
   dismiss: async (id) => q.dismiss(text(id, 32)),
   status: () => Promise.resolve(q.status()),
   linkClone: async (copyId, target) => {

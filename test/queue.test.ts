@@ -1762,3 +1762,86 @@ describe("the deck name on an item (T-80)", () => {
     expect(again.queue()[0]?.name).toBeNull();
   });
 });
+
+describe("dismiss all and the counts of the status (T-81)", () => {
+  const answers = (code: string): RegisterResult | Error => {
+    if (code === codeN(2)) {
+      return { kind: "claimed" };
+    }
+    if (code === codeN(3)) {
+      return { kind: "invalid", status: 404 };
+    }
+    if (code === codeN(4)) {
+      return { kind: "error", status: 500, retryAfterMs: null };
+    }
+    return created(code);
+  };
+
+  it("dismisses what is done and keeps what waits, and the status counts both", async () => {
+    const w = world(answers);
+    const q = w.make();
+    for (const i of [1, 2, 3, 4]) {
+      await q.scan(codeN(i), add);
+    }
+    await q.idle();
+    expect(q.queue().map((i) => i.status)).toEqual(["owned", "claimed", "invalid", "error"]);
+    // One scan waits: MV is not reachable without a token.
+    w.tokenOk.on = false;
+    await q.scan(codeN(5), add);
+    await q.idle();
+    expect(q.status()).toMatchObject({ left: 1, retryable: 1, dismissable: 4 });
+
+    await q.dismissAll();
+    expect(q.queue().map((i) => i.status)).toEqual(["queued"]);
+    expect(q.status()).toMatchObject({ left: 1, retryable: 0, dismissable: 0 });
+    // The code of the dismissed error is gone from the storage; the waiting one stays.
+    const stored = JSON.stringify(w.kv.data["scan.queue"]);
+    expect(stored).not.toContain(codeN(4));
+    expect(stored).toContain(codeN(5));
+    // The waiting scan still runs when MV is back.
+    w.tokenOk.on = true;
+    await q.retryAll();
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("owned");
+  });
+
+  it("keeps a scan that MV works on now", async () => {
+    const w = world(answers);
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const real = w.mv.register.bind(w.mv);
+    w.mv.register = async (t, code) => {
+      if (code === codeN(6)) {
+        await gate;
+      }
+      return real(t, code);
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    await q.scan(codeN(6), add);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(q.queue().map((i) => i.status)).toEqual(["owned", "working"]);
+    expect(q.status().dismissable).toBe(1);
+    await q.dismissAll();
+    expect(q.queue().map((i) => i.status)).toEqual(["working"]);
+    release();
+    await q.idle();
+    expect(q.queue().map((i) => i.status)).toEqual(["owned"]);
+  });
+
+  it("is on the bridge, with no argument to check, and the answers hold no code", async () => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    const w = world(answers);
+    const e = desktopEngine(w.make(), {
+      get: () => Promise.resolve({ layout, fillGaps: false }),
+      set: () => Promise.resolve(),
+    });
+    await e.scan(codeN(4), add);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await e.status()).toMatchObject({ retryable: 1, dismissable: 1 });
+    await e.dismissAll();
+    expect(await e.queue()).toEqual([]);
+    expect(await e.status()).toMatchObject({ retryable: 0, dismissable: 0 });
+  });
+});

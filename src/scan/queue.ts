@@ -53,9 +53,14 @@ export interface ScanOpts {
 }
 
 export interface QueueStatus {
+  /** The items that wait for MV. */
   left: number;
   etaMs: number;
   banner: string;
+  /** The items that Retry all would start: a failed scan that still has its code. */
+  retryable: number;
+  /** The items that Dismiss all would remove: every item that is not waiting or running. */
+  dismissable: number;
 }
 
 /** The options of the layout. They go in the settings that sync in task 7. */
@@ -313,7 +318,15 @@ export class ScanQueue {
 
   status(): QueueStatus {
     const left = this.entries.filter((e) => e.item.status === "queued").length;
-    return { left, etaMs: left * this.state.wait, banner: this.state.banner };
+    const retryable = this.entries.filter((e) => this.retryable(e)).length;
+    const dismissable = this.entries.filter((e) => this.dismissable(e)).length;
+    return {
+      left,
+      etaMs: left * this.state.wait,
+      banner: this.state.banner,
+      retryable,
+      dismissable,
+    };
   }
 
   queue(): ScanItem[] {
@@ -713,6 +726,22 @@ export class ScanQueue {
     this.paused = false;
     await this.save();
     this.kick();
+  }
+
+  // A scan that waits for MV, or that MV works on, stays in the list.
+  private dismissable(e: Entry): boolean {
+    return e.item.status !== "queued" && e.item.status !== "working";
+  }
+
+  /**
+   * DismissAll removes every entry that is not waiting or running (done,
+   * owned, claimed, invalid, error, clone, filed), and the code of an error
+   * with it. A waiting or running scan stays, and so do the copies.
+   */
+  async dismissAll(): Promise<void> {
+    await this.load();
+    this.entries = this.entries.filter((e) => !this.dismissable(e));
+    await this.save();
   }
 
   /** Dismiss removes an entry of the list, and its code with it. */

@@ -17,6 +17,8 @@ export interface ScanEngine {
   queue(): Promise<ScanItem[]>;
   retry(id: string): Promise<void>;
   retryAll(): Promise<void>;
+  /** Dismiss every item that is not waiting or running. */
+  dismissAll(): Promise<void>;
   dismiss(id: string): Promise<void>;
   /** The queue length, the time left, and the banner text. */
   status(): Promise<QueueStatus>;

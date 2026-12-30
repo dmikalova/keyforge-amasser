@@ -127,6 +127,7 @@ interface ScanEngine {
   queue(): Promise<ScanItem[]>;
   retry(id: string): Promise<void>;
   retryAll(): Promise<void>;
+  dismissAll(): Promise<void>; // every item that is not waiting or running
   status(): Promise<QueueStatus>; // left, eta, banner text
   linkClone(copyId: string, to: { code: string } | { deckId: string }): Promise<void>;
   onChange(cb: (s: QueueStatus) => void): () => void;
@@ -289,7 +290,7 @@ Acceptance:
 ### 6. keyforge-amasser — Add the engine interface and the scan bridge messages
 
 - `src/engine/api.ts` (the contract), the desktop engine in `bg.ts`, new
-  messages (`SCAN`, `SCAN_QUEUE`, `SCAN_RETRY`, `SCAN_RETRY_ALL`,
+  messages (`SCAN`, `SCAN_QUEUE`, `SCAN_RETRY`, `SCAN_RETRY_ALL`, `SCAN_DISMISS_ALL`,
   `SCAN_STATUS`, `CLONE_LINK`, `CLONE_REFILE`, `CLONES_UNLINKED`) and the
   `SCAN_CHANGED` push through `content-amasser.ts`.
 - Send `capabilities` in `HELLO` (`scan`, `locations`, `record`); `scan`

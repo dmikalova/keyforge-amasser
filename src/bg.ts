@@ -557,6 +557,9 @@ const handle = async (r: Request): Promise<unknown> => {
     case "SCAN_RETRY_ALL":
       await scanEngine.retryAll();
       return { ok: true };
+    case "SCAN_DISMISS_ALL":
+      await scanEngine.dismissAll();
+      return { ok: true };
     case "SCAN_DISMISS":
       await scanEngine.dismiss(r.id);
       return { ok: true };
