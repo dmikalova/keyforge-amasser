@@ -622,3 +622,35 @@ describe("bridge review fixes", () => {
     expect(again.slot).toBe("B100");
   });
 });
+
+describe("Kfc.saveCopy", () => {
+  it("sends only the newest 50 history rows", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+        json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+      }))
+      .on("PUT", /\/api\/amasser\/copies\/abc$/, () => ({ status: 204 }));
+    const history = Array.from({ length: 80 }, (_, i) => ({
+      at: i,
+      slot: `B${i}`,
+      status: "owned",
+    }));
+    await new Kfc(net.fetch, Date.now, 1).saveCopy("r", {
+      copyId: "abc",
+      hash: "abc",
+      deckId: null,
+      slot: "B79",
+      status: "owned",
+      clone: false,
+      history,
+      dirty: true,
+    });
+    const put = net.calls.find((c) => c.method === "PUT");
+    const sent = (put?.body as { history: { at: number }[]; dirty?: boolean }).history;
+    expect(sent).toHaveLength(50);
+    expect(sent[0]?.at).toBe(30);
+    expect((put?.body as { dirty?: boolean }).dirty).toBeUndefined();
+  });
+});

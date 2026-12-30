@@ -29,6 +29,9 @@ export interface KfcDeck {
  * refresh token for a 15-minute access token, and calls decks.keyforge.cards
  * with the access token.
  */
+/** The most history rows of a copy that kf.c keeps. */
+export const copyHistory = 50;
+
 export class Kfc {
   private access: { token: string; until: number; refresh: string } | null = null;
 
@@ -212,7 +215,9 @@ export class Kfc {
   /** SaveCopy creates or updates a copy. A write appends a history row. */
   async saveCopy(refresh: string, c: Copy, signal?: AbortSignal): Promise<void> {
     const { dirty: _dirty, ...body } = c;
-    await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, body);
+    // The server keeps the newest rows: send no more than it keeps.
+    const history = c.history.slice(-copyHistory);
+    await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, { ...body, history });
   }
 
   /** DeleteCopy removes a copy that joined another copy of the same deck. */
