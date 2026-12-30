@@ -31,6 +31,10 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
   const tokenOk = { on: true };
   /** What kf.c answers for the taken ranges: ranges, null (no route) or an error. */
   const takenNow: { v: Taken | null | Error } = { v: null };
+  /** While set, the read of the taken ranges waits for it. */
+  const takenGate: { p: Promise<void> | null } = { p: null };
+  /** Fail makes the copies read of kf.c throw, like a short or failed read. */
+  const copiesFail = { on: false };
   const mv: MvScan = {
     register: (_t, code) => {
       mvCalls.push({ at: t, kind: "register", code });
@@ -54,10 +58,18 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       mined.push(...ids);
       return Promise.resolve();
     }),
-    copies: spy(() => Promise.resolve([...saved.values()])),
-    taken: spy(() =>
-      takenNow.v instanceof Error ? Promise.reject(takenNow.v) : Promise.resolve(takenNow.v),
+    copies: spy(() =>
+      copiesFail.on
+        ? Promise.reject(new Error("short read"))
+        : Promise.resolve([...saved.values()]),
     ),
+    taken: spy(async () => {
+      await takenGate.p;
+      if (takenNow.v instanceof Error) {
+        throw takenNow.v;
+      }
+      return takenNow.v;
+    }),
     deleteCopy: spy((id: string) => {
       saved.delete(id);
       return Promise.resolve();
@@ -82,11 +94,17 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
         return Promise.resolve();
       },
     });
+  const advance = (ms: number): void => {
+    t += ms;
+  };
   return {
     make,
     kv,
     tokenOk,
     takenNow,
+    takenGate,
+    copiesFail,
+    advance,
     mv,
     mvCalls,
     kfcSeen,
@@ -330,7 +348,7 @@ describe("ScanQueue review fixes", () => {
     let held = false;
     w.kv.set = async (items) => {
       const list = items["scan.queue"] as { item: { status: string } }[];
-      if (!held && list.every((e) => e.item.status !== "queued")) {
+      if (!held && list.length > 0 && list.every((e) => e.item.status !== "queued")) {
         held = true;
         await new Promise<void>((r) => {
           release = r;
@@ -868,17 +886,15 @@ describe("taken ranges of kf.c", () => {
     expect(q.queue().find((i) => i.id === item.id)?.slot).toBe("B101");
   });
 
-  it("reads the ranges again for a new run, so that a freed slot comes back", async () => {
+  it("reads the ranges again for a new run: a slot that only kf.c frees comes back", async () => {
     const w = world((c) => created(c));
     w.settings.fillGaps = true;
+    w.takenNow.v = new Map([["B1", [[0, 1]]]]);
     const q = w.make();
-    for (let i = 0; i < 3; i++) {
-      await q.scan(codeN(i), add);
-    }
+    const first = await q.scan(codeN(1), add);
     await q.idle();
-    // The person deleted the copy in B101 on the site: kf.c freed the slot.
-    const gone = [...w.saved.values()].find((c) => c.slot === "B101") as Copy;
-    w.saved.delete(gone.copyId);
+    expect(q.queue().find((i) => i.id === first.id)?.slot).toBe("B102");
+    // kf.c frees B101 (no copy here holds it): the next run sees it.
     w.takenNow.v = new Map([
       [
         "B1",
@@ -888,10 +904,26 @@ describe("taken ranges of kf.c", () => {
         ],
       ],
     ]);
-    await q.sync();
-    const item = await q.scan(codeN(9), add);
+    const second = await q.scan(codeN(2), add);
     await q.idle();
-    expect(q.queue().find((i) => i.id === item.id)?.slot).toBe("B101");
+    expect(q.queue().find((i) => i.id === second.id)?.slot).toBe("B101");
+  });
+
+  it("gives two quick scans two slots while the ranges are on their way", async () => {
+    const w = world((c) => created(c));
+    w.settings.fillGaps = true;
+    let release = () => {};
+    w.takenGate.p = new Promise<void>((r) => (release = r));
+    const q = w.make();
+    const a = q.scan(codeN(1), add);
+    const b = q.scan(codeN(2), add);
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [x, y] = await Promise.all([a, b]);
+    await q.idle();
+    const slots = [x, y].map((i) => q.queue().find((e) => e.id === i.id)?.slot);
+    expect(new Set(slots).size).toBe(2);
+    expect([...slots].sort((a, b) => String(a).localeCompare(String(b)))).toEqual(["B100", "B101"]);
   });
 
   it("ignores a server that has no taken route (404)", async () => {
@@ -961,5 +993,134 @@ describe("taken ranges of kf.c", () => {
     await q.scan(codeN(1), add);
     await q.idle();
     expect(w.kfcSeen.join(" ")).not.toContain(codeN(1));
+  });
+});
+
+describe("sync with kf.c", () => {
+  const MIN = 60_000;
+  const fill = async (q: ScanQueue, n: number) => {
+    for (let i = 0; i < n; i++) {
+      await q.scan(codeN(i), add);
+    }
+    await q.idle();
+  };
+
+  it("frees the slot of a copy that was deleted on the site, after a sync that a scan starts", async () => {
+    const w = world((c) => created(c));
+    w.settings.fillGaps = true;
+    const q = w.make();
+    await fill(q, 3);
+    const gone = [...w.saved.values()].find((c) => c.slot === "B101") as Copy;
+    w.saved.delete(gone.copyId);
+    // Within five minutes no sync runs: the local copy still holds B101.
+    const early = await q.scan(codeN(8), add);
+    await q.idle();
+    expect(q.queue().find((i) => i.id === early.id)?.slot).toBe("B200");
+    w.advance(6 * MIN);
+    const late = await q.scan(codeN(9), add);
+    await q.idle();
+    expect(q.queue().find((i) => i.id === late.id)?.slot).toBe("B101");
+  });
+
+  it("keeps a copy that kf.c never had, and a copy with no slot", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.idle();
+    expect(q.allCopies()).toHaveLength(1);
+    w.advance(6 * MIN);
+    await q.scan(codeN(2), { mode: "add", fileAway: false });
+    await q.idle();
+    expect(q.allCopies()).toHaveLength(2);
+  });
+
+  it("prunes nothing when the read of the copies fails", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await fill(q, 2);
+    w.saved.clear();
+    w.copiesFail.on = true;
+    w.advance(6 * MIN);
+    await q.scan(codeN(5), add);
+    await q.idle();
+    expect(q.allCopies().length).toBeGreaterThanOrEqual(3);
+    // The scan itself was not blocked by the failed read.
+    expect(q.queue().every((i) => i.status === "owned")).toBe(true);
+  });
+
+  it("keeps the box and the position when the layout is blank later", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = realLayout;
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect([...w.saved.values()][0]?.box).toBe("A1");
+    w.settings.layout = "";
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const copy = [...w.saved.values()][0] as Copy;
+    expect([copy.box, copy.pos]).toEqual(["A1", 0]);
+  });
+
+  it("does not send the bookkeeping fields to kf.c", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+        json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+      }))
+      .on("PUT", /\/api\/amasser\/copies\//, () => ({ status: 204 }));
+    await new Kfc(net.fetch, Date.now, 1).saveCopy("r", {
+      copyId: "abc",
+      hash: "abc",
+      deckId: null,
+      slot: "B100",
+      status: "owned",
+      clone: false,
+      history: [],
+      dirty: true,
+      synced: true,
+      tracked: "B100",
+      box: "B1",
+      pos: 0,
+    });
+    const body = net.calls.find((c) => c.method === "PUT")?.body as object;
+    expect(body).not.toHaveProperty("synced");
+    expect(body).not.toHaveProperty("tracked");
+    expect(body).toMatchObject({ box: "B1", pos: 0 });
+  });
+});
+
+describe("Kfc reads that are short", () => {
+  const login = () => ({
+    json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+  });
+
+  it("throws on a body with no copies, no next, or too many pages", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const bodies: unknown[] = [{ next: null }, { copies: [] }, { copies: [], next: "x" }];
+    for (const body of bodies) {
+      const net = new FakeFetch()
+        .on("POST", "https://login.keyforge.cards/api/extension/access", login)
+        .on("GET", /\/api\/amasser\/copies\?/, () => ({ json: body }));
+      await expect(new Kfc(net.fetch, Date.now, 1).copies("r")).rejects.toThrow();
+    }
+    const none = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", login)
+      .on("GET", /\/api\/amasser\/copies\?/, () => ({ json: { copies: [], next: null } }));
+    expect(await new Kfc(none.fetch, Date.now, 1).copies("r")).toEqual([]);
+  });
+
+  it("gives up on a /taken read that hangs", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", login)
+      .on("GET", /\/api\/amasser\/taken$/, () => ({ json: { boxes: {} } }));
+    net.hold = new Promise<void>(() => {});
+    const t = Date.now();
+    await expect(new Kfc(net.fetch, Date.now, 1, 30).takenRanges("r")).rejects.toThrow();
+    expect(Date.now() - t).toBeLessThan(1000);
   });
 });

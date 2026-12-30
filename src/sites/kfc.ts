@@ -40,11 +40,16 @@ const maxPos = 99_999;
 const parseCopy = (c: unknown): Copy => {
   const o = obj(c);
   const hash = str(o["hash"]);
+  const slot = str(o["slot"]) || null;
+  const box = str(o["box"]);
+  const pos = o["pos"];
+  const at = slot !== null && box !== "" && typeof pos === "number" ? { box, pos } : null;
   return {
+    ...(at === null ? {} : { box: at.box, pos: at.pos, tracked: slot }),
     copyId: str(o["copyId"]),
     hash: hash === "" ? null : hash,
     deckId: str(o["deckId"]) || null,
-    slot: str(o["slot"]) || null,
+    slot,
     status: str(o["status"]) || "owned",
     clone: o["clone"] === true,
     history: arr(o["history"]).map((h) => ({
@@ -62,11 +67,13 @@ export class Kfc {
   private readonly f: Fetch;
   private readonly now: () => number;
   private readonly retryMs: number;
+  private readonly takenMs: number;
 
-  constructor(f: Fetch, now: () => number = Date.now, retryMs = 5000) {
+  constructor(f: Fetch, now: () => number = Date.now, retryMs = 5000, takenMs = 3000) {
     this.f = f;
     this.now = now;
     this.retryMs = retryMs;
+    this.takenMs = takenMs;
   }
 
   /** Connect checks a new refresh token and returns its user. */
@@ -217,18 +224,22 @@ export class Kfc {
   async copies(refresh: string, signal?: AbortSignal): Promise<Copy[]> {
     const out: Copy[] = [];
     let after = "";
+    // A short or odd read must not look like "kf.c has nothing": it throws.
     for (let page = 0; page < 100; page++) {
       const q = after === "" ? "?limit=500" : `?limit=500&after=${encodeURIComponent(after)}`;
       const r = obj(await this.api(refresh, "GET", `/api/amasser/copies${q}`, signal));
-      for (const c of arr(r["copies"])) {
+      if (!Array.isArray(r["copies"]) || !("next" in r)) {
+        throw new Error("kf.c answered the copies with an unexpected body");
+      }
+      for (const c of r["copies"]) {
         out.push(parseCopy(c));
       }
       after = str(r["next"]);
       if (after === "") {
-        break;
+        return out;
       }
     }
-    return out;
+    throw new Error("kf.c has more copies than one read takes");
   }
 
   /**
@@ -238,7 +249,7 @@ export class Kfc {
    * untracked, so that kf.c releases the position it had.
    */
   async saveCopy(refresh: string, c: Copy, signal?: AbortSignal): Promise<void> {
-    const { dirty: _dirty, box, pos, ...body } = c;
+    const { dirty: _dirty, synced: _synced, tracked: _tracked, box, pos, ...body } = c;
     // The server keeps the newest rows: send no more than it keeps.
     const history = c.history.slice(-copyHistory);
     const tracked =
@@ -259,13 +270,19 @@ export class Kfc {
 
   /**
    * TakenRanges returns the taken positions of each box that kf.c keeps, or
-   * null when the server has no such route yet (404). Other failures throw:
-   * the queue catches them and uses its own copies.
+   * null when the server has no such route yet (404). Other failures throw,
+   * and so does a read that takes longer than a few seconds: the queue
+   * catches them and uses its own copies.
    */
   async takenRanges(refresh: string, signal?: AbortSignal): Promise<Taken | null> {
     let r: unknown;
     try {
-      r = await this.api(refresh, "GET", "/api/amasser/taken", signal);
+      r = await this.api(
+        refresh,
+        "GET",
+        "/api/amasser/taken",
+        signal ?? AbortSignal.timeout(this.takenMs),
+      );
     } catch (e) {
       if (e instanceof HttpError && e.status === 404) {
         return null;
