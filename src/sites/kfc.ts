@@ -223,4 +223,9 @@ export class Kfc {
     const { dirty: _dirty, ...body } = c;
     await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, body);
   }
+
+  /** DeleteCopy removes a copy that joined another copy of the same deck. */
+  async deleteCopy(refresh: string, copyId: string, signal?: AbortSignal): Promise<void> {
+    await this.api(refresh, "DELETE", `/api/amasser/copies/${copyId}`, signal);
+  }
 }

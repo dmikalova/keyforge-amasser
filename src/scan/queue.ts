@@ -92,6 +92,7 @@ export interface KfcScan {
   mine(ids: string[]): Promise<void>;
   copies(): Promise<Copy[]>;
   saveCopy(c: Copy): Promise<void>;
+  deleteCopy(copyId: string): Promise<void>;
 }
 
 export interface ScanDeps {
@@ -115,6 +116,8 @@ interface Entry {
   clone: boolean;
   opts: ScanOpts;
   tries: number;
+  /** MV took the code (a 409 without a deck ID): a retry must not register again. */
+  registered?: boolean;
 }
 
 interface State {
@@ -123,6 +126,8 @@ interface State {
   wait: number;
   lastMv: number;
   lastSlot: string | null;
+  /** The copies that were merged away and that kf.c must delete. */
+  deleted: string[];
   banner: string;
 }
 
@@ -131,7 +136,14 @@ const key = { queue: "scan.queue", copies: "scan.copies", state: "scan.state" };
 /** The queue keeps the last entries that are done; an entry to retry stays. */
 const keepDone = 100;
 
-const idle = (): State => ({ seq: 0, wait: mvPace.base, lastMv: 0, lastSlot: null, banner: "" });
+const idle = (): State => ({
+  seq: 0,
+  wait: mvPace.base,
+  lastMv: 0,
+  lastSlot: null,
+  deleted: [],
+  banner: "",
+});
 
 const isMvAuth = (e: AuthError): boolean => e.url.includes("keyforgegame.com");
 
@@ -230,6 +242,23 @@ export class ScanQueue {
       });
   }
 
+  private byHash(hash: string): Copy | undefined {
+    return this.copies.get(hash) ?? [...this.copies.values()].find((c) => c.hash === hash);
+  }
+
+  // Merge removes a copy that joined another one, here and on kf.c, and points
+  // the entries of that copy to the one that stays.
+  private async drop(gone: Copy, stays: Copy): Promise<void> {
+    this.copies.delete(gone.copyId);
+    this.state.deleted.push(gone.copyId);
+    for (const x of this.entries) {
+      if (x.copyId === gone.copyId) {
+        x.copyId = stays.copyId;
+      }
+    }
+    await this.pushDirty();
+  }
+
   private find(deckId: string | null, not: string): Copy | undefined {
     if (deckId === null) {
       return undefined;
@@ -298,7 +327,7 @@ export class ScanQueue {
   // in Add mode. Refile keeps the old slot out of the pick, so the new slot differs.
   private async place(e: Entry, hash: string | null): Promise<void> {
     const same = e.clone ? undefined : this.find(e.deckId, e.copyId);
-    let copy = this.copies.get(e.copyId) ?? same;
+    let copy = (hash === null ? undefined : this.byHash(hash)) ?? this.copies.get(e.copyId) ?? same;
     if (copy === undefined) {
       copy = {
         copyId: e.copyId,
@@ -474,6 +503,9 @@ export class ScanQueue {
     await this.pushDirty();
     for (const c of await this.d.kfc.copies()) {
       const mine = this.copies.get(c.copyId);
+      if (this.state.deleted.includes(c.copyId)) {
+        continue;
+      }
       if (mine === undefined || !mine.dirty) {
         this.copies.set(c.copyId, { ...c, dirty: false });
       }
@@ -482,6 +514,14 @@ export class ScanQueue {
   }
 
   private async pushDirty(): Promise<void> {
+    for (const id of this.state.deleted) {
+      try {
+        await this.d.kfc.deleteCopy(id);
+        this.state.deleted = this.state.deleted.filter((x) => x !== id);
+      } catch {
+        // kf.c did not get it: the next sync or an idle queue tries again.
+      }
+    }
     for (const c of this.copies.values()) {
       if (c.dirty) {
         await this.push(c);
@@ -553,7 +593,7 @@ export class ScanQueue {
         await this.finish(e, "clone", null, h);
         return true;
       }
-      const known = this.copies.get(h);
+      const known = this.byHash(h);
       if (known?.status === "owned" && known.deckId !== null) {
         // The deck is known and owned: no MV call.
         await this.finish(e, "owned", known.deckId, h);
@@ -563,33 +603,42 @@ export class ScanQueue {
       if (token === null) {
         return this.stop(e, "Allow Master Vault access and sign in to scan");
       }
-      const r = await this.mvCall(() => this.d.mv.register(token, code));
-      if (r.kind === "error" && r.status === 429) {
-        this.backoff(e, r.retryAfterMs);
-        await this.save();
-        return true;
-      }
-      this.state.wait = mvPace.base;
-      if (this.state.banner.startsWith("Master Vault is slow")) {
-        this.state.banner = "";
-      }
-      if (r.kind === "owned") {
-        // A 409 has no UUID: kf.c may know it, or the codes route tells.
-        const deckId =
-          r.deckId ??
-          (await this.d.kfc.lookup(h)) ??
-          (await this.mvCall(() => this.d.mv.deckIdForCode(token, code)));
-        if (deckId === null) {
-          await this.finish(e, "error", null, h, "Registered, but the deck is not known. Retry");
-        } else {
-          await this.finish(e, "owned", deckId, h);
+      if (e.registered !== true) {
+        const r = await this.mvCall(() => this.d.mv.register(token, code));
+        if (r.kind === "error" && r.status === 429) {
+          this.backoff(e, r.retryAfterMs);
+          await this.save();
+          return true;
         }
-      } else if (r.kind === "claimed") {
-        await this.finish(e, "claimed", null, h, "Claimed by another user");
-      } else if (r.kind === "invalid") {
-        await this.finish(e, "invalid", null, h, "Master Vault does not know this code");
+        if (r.kind === "claimed") {
+          this.fast();
+          await this.finish(e, "claimed", null, h, "Claimed by another user");
+        } else if (r.kind === "invalid") {
+          this.fast();
+          await this.finish(e, "invalid", null, h, "Master Vault does not know this code");
+        } else if (r.kind === "error") {
+          await this.finish(e, "error", null, h, "Master Vault failed. Retry later");
+        } else if (r.deckId !== null) {
+          this.fast();
+          await this.finish(e, "owned", r.deckId, h);
+        } else {
+          // A 409 has no UUID: remember that MV took the code, and look the deck up.
+          e.registered = true;
+          await this.save();
+        }
+        if (e.registered !== true) {
+          return true;
+        }
+      }
+      // kf.c may know the UUID of the hash, or the codes route tells.
+      const deckId =
+        (await this.d.kfc.lookup(h)) ??
+        (await this.mvCall(() => this.d.mv.deckIdForCode(token, code)));
+      this.fast();
+      if (deckId === null) {
+        await this.finish(e, "error", null, h, "Registered, but the deck is not known. Retry");
       } else {
-        await this.finish(e, "error", null, h, "Master Vault failed. Retry later");
+        await this.finish(e, "owned", deckId, h);
       }
       return true;
     } catch (err) {
@@ -606,6 +655,14 @@ export class ScanQueue {
       }
       // A kf.c or network failure: keep the scan and wait for a retry.
       return this.stop(e, "Could not reach keyforge.cards or Master Vault. Retry");
+    }
+  }
+
+  // A step that MV answered well: back to the normal wait.
+  private fast(): void {
+    this.state.wait = mvPace.base;
+    if (this.state.banner.startsWith("Master Vault is slow")) {
+      this.state.banner = "";
     }
   }
 
@@ -639,7 +696,8 @@ export class ScanQueue {
       }
       copy.deckId = deckId ?? copy.deckId;
       copy = await this.reconcile(e, copy);
-      if (e.opts.fileAway && copy.slot !== null) {
+      // kf.c has every copy with a slot: it gets a change of status or deck too.
+      if (copy.slot !== null) {
         copy.dirty = true;
         await this.push(copy);
       }
@@ -651,6 +709,20 @@ export class ScanQueue {
     }
     if (status !== "error") {
       e.code = null;
+      // An older failed scan of the same code is done too: drop its code.
+      for (const o of this.entries) {
+        if (
+          o !== e &&
+          o.item.status === "error" &&
+          o.code !== null &&
+          o.item.hash === e.item.hash
+        ) {
+          o.code = null;
+          o.item.status = status;
+          o.item.deckId = deckId;
+          o.item.message = "Done by a later scan";
+        }
+      }
     }
     this.prune();
     await this.save();
@@ -670,8 +742,7 @@ export class ScanQueue {
     if (e.opts.mode === "add" || !e.opts.fileAway) {
       other.hash ??= copy.hash;
       other.status = copy.status;
-      this.copies.delete(copy.copyId);
-      e.copyId = other.copyId;
+      await this.drop(copy, other);
       e.item.slot = other.slot;
       e.item.message = `Already filed at ${other.slot ?? ""}`;
       other.dirty = true;
@@ -679,7 +750,7 @@ export class ScanQueue {
     }
     copy.hash ??= other.hash;
     copy.history.unshift(...other.history);
-    this.copies.delete(other.copyId);
+    await this.drop(other, copy);
     return copy;
   }
 

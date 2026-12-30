@@ -56,6 +56,10 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       return Promise.resolve();
     }),
     copies: spy(() => Promise.resolve([...saved.values()])),
+    deleteCopy: spy((id: string) => {
+      saved.delete(id);
+      return Promise.resolve();
+    }),
     saveCopy: spy((c: Copy) => {
       saved.set(c.copyId, structuredClone(c));
       return Promise.resolve();
@@ -435,20 +439,66 @@ describe("ScanQueue review fixes", () => {
     expect(q.status().banner).toBe("Sign in to keyforge.cards again");
   });
 
-  it("backs off on a 429 of the codes route", async () => {
+  it("backs off on a 429 of the codes route and does not register again", async () => {
     const { MvRateLimit } = await import("../src/sites/mv.ts");
     const w = world(() => owned409);
-    let n = 0;
-    w.mv.deckIdForCode = () =>
-      ++n <= 2 ? Promise.reject(new MvRateLimit(null)) : Promise.resolve("uuid-x");
+    const at: number[] = [];
+    w.mv.deckIdForCode = () => {
+      at.push(w.clock());
+      return at.length <= 3 ? Promise.reject(new MvRateLimit(null)) : Promise.resolve("uuid-x");
+    };
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
     expect(q.queue()[0]?.status).toBe("owned");
-    const gaps = w.mvCalls.slice(1).map((c, i) => c.at - (w.mvCalls[i]?.at ?? 0));
-    // A 429 of the codes route doubles the wait: no MV call comes sooner than 10 s after it.
-    expect(gaps.length).toBeGreaterThan(1);
-    expect(gaps.every((g) => g >= 10_000)).toBe(true);
+    expect(w.mvCalls.filter((c) => c.kind === "register")).toHaveLength(1);
+    const gaps = at.slice(1).map((x, i) => x - (at[i] ?? 0));
+    expect(gaps).toEqual([10_000, 20_000, 40_000]);
+  });
+
+  it("keeps one copy on kf.c when a code joins a deck URL, and a rescan skips MV", async () => {
+    const id = "8e1f2a3b-0000-4000-8000-123456789abc";
+    const w = world(() => ({ kind: "owned", deckId: id }));
+    const q = w.make();
+    await q.scan(`https://www.keyforgegame.com/deck-details/${id}`, add);
+    await q.idle();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(w.saved.size).toBe(1);
+    expect([...w.saved.keys()]).toEqual([`deck:${id}`]);
+    const calls = w.mvCalls.length;
+    const again = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(again.slot).toBe("B100");
+    expect(w.mvCalls).toHaveLength(calls);
+    await q.sync();
+    expect(q.allCopies().filter((c) => c.slot !== null)).toHaveLength(1);
+  });
+
+  it("pushes a status change when File away is off", async () => {
+    let bad = true;
+    const w = world((c) => (bad ? { kind: "error", status: 500, retryAfterMs: null } : created(c)));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect([...w.saved.values()][0]?.status).toBe("error");
+    bad = false;
+    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.idle();
+    expect([...w.saved.values()][0]?.status).toBe("owned");
+  });
+
+  it("drops the code of an old failed scan when a later scan of the deck is done", async () => {
+    let bad = true;
+    const w = world((c) => (bad ? { kind: "error", status: 500, retryAfterMs: null } : created(c)));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    bad = false;
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(JSON.stringify(w.kv.data["scan.queue"])).not.toContain(codeN(1));
+    expect(q.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
   });
 
   it("does not strand an entry when a write fails, and dismiss removes it", async () => {

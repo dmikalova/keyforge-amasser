@@ -46,7 +46,8 @@ Status: approved by the user for phase 1, tasks 1 and 2 first (2026-12-30).
   `GET /api/amasser/hashes/{hash}` returns `{deckId}` or 404, and
   `PUT /api/amasser/hashes/{hash}` with `{deckId}`. The slot and the status
   stay private to the owner: `GET /api/amasser/copies` and
-  `PUT /api/amasser/copies/{copyId}` (task 3). A known owned copy of the
+  `PUT` and `DELETE /api/amasser/copies/{copyId}` (task 3; a delete joins two
+  copies of one deck). A known owned copy of the
   user skips MV; a 409 asks the hash route for the UUID before it uses the
   MV codes route.
 - **The scan options are not in `Settings` yet.** The queue reads them from
