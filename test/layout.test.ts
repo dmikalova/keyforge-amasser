@@ -1,0 +1,440 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  type Box,
+  type Filled,
+  type LayoutSpec,
+  nextSlot,
+  parseLayout,
+  type Pick,
+  slotOf,
+  slots,
+  takenFromSlots,
+  textToLayout,
+} from "../src/scan/layout.ts";
+
+/** The real layout of the user: the historical ranges, with the sleeved box A1. */
+const real: LayoutSpec = {
+  v: 2,
+  groups: [
+    {
+      primary: { kind: "letters", from: "A", to: "A" },
+      secondary: { from: 1, to: 2 },
+      capacity: 100,
+      perBox: { A1: 60 },
+    },
+    {
+      primary: { kind: "letters", from: "B", to: "B" },
+      secondary: { from: 3, to: 4 },
+      capacity: 100,
+    },
+    {
+      primary: { kind: "letters", from: "C", to: "C" },
+      secondary: { from: 1, to: 5 },
+      capacity: 100,
+    },
+    {
+      primary: { kind: "letters", from: "D", to: "D" },
+      secondary: { from: 1, to: 6 },
+      capacity: 100,
+    },
+    {
+      primary: { kind: "letters", from: "E", to: "E" },
+      secondary: { from: 1, to: 6 },
+      capacity: 100,
+    },
+  ],
+};
+
+const boxesOf = (spec: LayoutSpec): Box[] => {
+  const l = parseLayout(JSON.stringify(spec));
+  expect(l.errors).toBeUndefined();
+  return l.boxes ?? [];
+};
+
+const errorsOf = (spec: unknown) => parseLayout(JSON.stringify(spec)).errors ?? [];
+
+const filled = (used: string[] = [], last: string | null = null, taken?: Filled["taken"]) =>
+  ({ used: new Set(used), last, ...(taken === undefined ? {} : { taken }) }) as Filled;
+
+const slot = (p: Pick): string => ("slot" in p ? p.slot : `error: ${p.error}`);
+
+describe("the layout of the user", () => {
+  const boxes = boxesOf(real);
+  const box = (id: string) => boxes.find((b) => b.id === id) as Box;
+
+  it("has the historical ranges", () => {
+    expect(boxes.map((b) => b.id).join(" ")).toBe(
+      "A1 A2 B3 B4 C1 C2 C3 C4 C5 D1 D2 D3 D4 D5 D6 E1 E2 E3 E4 E5 E6",
+    );
+  });
+
+  it("gives the sleeved box A1 60 slots and the others 100", () => {
+    expect(slots(box("A1"))[0]).toBe("A100");
+    expect(slots(box("A1")).at(-1)).toBe("A159");
+    expect(slots(box("A1"))).toHaveLength(60);
+    expect(slots(box("A2"))[0]).toBe("A200");
+    expect(slots(box("A2")).at(-1)).toBe("A299");
+    expect(slots(box("B3"))[0]).toBe("B300");
+    expect(slots(box("D6")).at(-1)).toBe("D699");
+  });
+
+  it("fills A1 to its own capacity, then A2, and goes on to B3", () => {
+    expect(slot(nextSlot(boxes, filled(), "append"))).toBe("A100");
+    expect(slot(nextSlot(boxes, filled(["A159"], "A159"), "append"))).toBe("A200");
+    expect(slot(nextSlot(boxes, filled(["A299"], "A299"), "append"))).toBe("B300");
+    expect(slot(nextSlot(boxes, filled(["B499"], "B499"), "append"))).toBe("C100");
+  });
+
+  it("starts a new box E7 with the capacity of its group", () => {
+    const p = nextSlot(boxes, filled(["E699"], "E699"), "append");
+    expect(slot(p)).toBe("E700");
+    expect("newBox" in p && p.newBox).toBe(true);
+    expect("box" in p && p.box.id).toBe("E7");
+  });
+
+  it("starts a new box after a sleeved last box with the group capacity", () => {
+    const spec: LayoutSpec = {
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 1 },
+          capacity: 100,
+          perBox: { A1: 3 },
+        },
+      ],
+    };
+    const b = boxesOf(spec);
+    const p = nextSlot(b, filled(["A102"], "A102"), "append");
+    expect(slot(p)).toBe("A200");
+    expect(slot(nextSlot(b, filled(["A299"], "A299"), "append"))).toBe("A300");
+  });
+
+  it("reserves a group and picks it by ID", () => {
+    const spec = structuredClone(real);
+    (spec.groups[0] as { reserved?: boolean }).reserved = true;
+    const b = boxesOf(spec);
+    expect(slot(nextSlot(b, filled(), "append"))).toBe("B300");
+    expect(slot(nextSlot(b, filled(["A100", "A101"]), { reserved: "a1" }))).toBe("A102");
+    expect(slot(nextSlot(b, filled(["A159"]), { reserved: "A1" }))).toBe("error: box A1 is full");
+  });
+});
+
+describe("blocked ranges", () => {
+  const spec: LayoutSpec = {
+    ...real,
+    blocked: [
+      { box: "A1", from: 0, to: 4 },
+      { box: "A1", from: 58, to: 59 },
+    ],
+  };
+  const boxes = boxesOf(spec);
+
+  it("leaves the blocked positions out of the slots", () => {
+    const s = slots(boxes[0] as Box);
+    expect(s).toHaveLength(53);
+    expect(s[0]).toBe("A105");
+    expect(s.at(-1)).toBe("A157");
+  });
+
+  it("never gives a blocked slot, in append and in fill gaps", () => {
+    expect(slot(nextSlot(boxes, filled(), "append"))).toBe("A105");
+    expect(slot(nextSlot(boxes, filled(), "fillGaps"))).toBe("A105");
+    expect(slot(nextSlot(boxes, filled(["A157"], "A157"), "append"))).toBe("A200");
+    expect(slot(nextSlot(boxes, filled(["A105", "A106"]), "fillGaps"))).toBe("A107");
+  });
+
+  it("counts a blocked end as a full reserved box", () => {
+    const r: LayoutSpec = structuredClone(spec);
+    (r.groups[0] as { reserved?: boolean }).reserved = true;
+    const b = boxesOf(r);
+    expect(slot(nextSlot(b, filled(), { reserved: "A1" }))).toBe("error: box A1 is full");
+  });
+
+  it("rejects a blocked range outside the box or on an unknown box", () => {
+    expect(errorsOf({ ...real, blocked: [{ box: "A1", from: 50, to: 60 }] })).toHaveLength(1);
+    expect(errorsOf({ ...real, blocked: [{ box: "Q9", from: 0, to: 1 }] })).toHaveLength(1);
+    expect(errorsOf({ ...real, blocked: [{ box: "A1", from: 5, to: 2 }] })).toHaveLength(1);
+  });
+});
+
+describe("indexes, prefix and suffix", () => {
+  it("pads the secondary index with leading zeros", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "B" },
+          secondary: { from: 1, to: 2, leadingZeros: 2 },
+          capacity: 100,
+        },
+      ],
+    });
+    expect(b.map((x) => x.id)).toEqual(["A01", "A02", "B01", "B02"]);
+    expect(slotOf(b[0] as Box, 5)).toBe("A0105");
+  });
+
+  it("counts a number primary with leading zeros and no secondary", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [{ primary: { kind: "numbers", from: 1, to: 2, leadingZeros: 3 }, capacity: 3 }],
+    });
+    expect(b.map((x) => x.id)).toEqual(["001", "002"]);
+    expect(slots(b[1] as Box)).toEqual(["00200", "00201", "00202"]);
+    expect(slot(nextSlot(b, filled(["00202"], "00202"), "append"))).toBe("00300");
+  });
+
+  it("adds a prefix and a suffix around the slot", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          prefix: "KF-",
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 2 },
+          suffix: "-X",
+          capacity: 3,
+        },
+      ],
+    });
+    expect(b.map((x) => x.id)).toEqual(["KF-A1-X", "KF-A2-X"]);
+    expect(slots(b[0] as Box)).toEqual(["KF-A100-X", "KF-A101-X", "KF-A102-X"]);
+    expect(slot(nextSlot(b, filled(["KF-A102-X"], "KF-A102-X"), "append"))).toBe("KF-A200-X");
+    const p = nextSlot(b, filled(["KF-A202-X"], "KF-A202-X"), "append");
+    expect(slot(p)).toBe("KF-A300-X");
+    expect("box" in p && p.box.id).toBe("KF-A3-X");
+    expect(slot(nextSlot(b, filled(["KF-A300-X"], "KF-A300-X"), "append"))).toBe("KF-A301-X");
+  });
+
+  it("makes a letter range with two letters", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "AY", to: "BA" },
+          secondary: { from: 1, to: 1 },
+          capacity: 2,
+        },
+      ],
+    });
+    expect(b.map((x) => x.id)).toEqual(["AY1", "AZ1", "BA1"]);
+  });
+});
+
+describe("validation", () => {
+  const one = (g: object): unknown => ({
+    v: 2,
+    groups: [{ primary: { kind: "letters", from: "A", to: "A" }, capacity: 10, ...g }],
+  });
+
+  it("rejects boxes whose slot names collide", () => {
+    const e = errorsOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "B", to: "B" },
+          secondary: { from: 1, to: 1 },
+          capacity: 1000,
+        },
+        {
+          primary: { kind: "letters", from: "B", to: "B" },
+          secondary: { from: 10, to: 10 },
+          capacity: 100,
+        },
+      ],
+    });
+    expect(e.map((x) => x.line)).toEqual([2]);
+    expect(e[0]?.message).toContain("same slot names");
+  });
+
+  it("allows a prefix that makes the names differ", () => {
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [
+          {
+            primary: { kind: "letters", from: "B", to: "B" },
+            secondary: { from: 1, to: 1 },
+            capacity: 1000,
+          },
+          {
+            prefix: "X",
+            primary: { kind: "letters", from: "B", to: "B" },
+            secondary: { from: 10, to: 10 },
+            capacity: 100,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("rejects a box that two groups make", () => {
+    const g = { primary: { kind: "letters", from: "A", to: "A" }, secondary: { from: 1, to: 2 } };
+    const e = errorsOf({
+      v: 2,
+      groups: [
+        { ...g, capacity: 10 },
+        { ...g, secondary: { from: 2, to: 3 }, capacity: 10 },
+      ],
+    });
+    expect(e.map((x) => x.line)).toEqual([2]);
+    expect(e[0]?.message).toContain("already in the layout");
+  });
+
+  it("rejects a per-box capacity for a box that is not in the group", () => {
+    expect(errorsOf(one({ perBox: { Z9: 5 } }))).toHaveLength(1);
+    expect(errorsOf(one({ secondary: { from: 1, to: 1 }, perBox: { A1: 0 } }))).toHaveLength(1);
+  });
+
+  it("enforces the limits", () => {
+    expect(errorsOf(one({ capacity: 10_001 }))).toHaveLength(1);
+    expect(errorsOf(one({ capacity: 0 }))).toHaveLength(1);
+    expect(errorsOf(one({ capacity: 1.5 }))).toHaveLength(1);
+    expect(errorsOf(one({ prefix: "TOOLONGPREFIX" }))).toHaveLength(1);
+    expect(errorsOf(one({ suffix: "a b" }))).toHaveLength(1);
+    expect(errorsOf(one({ secondary: { from: 1, to: 1001 } }))).toHaveLength(1);
+    expect(errorsOf(one({ secondary: { from: 5, to: 1 } }))).toHaveLength(1);
+    expect(errorsOf(one({ secondary: { from: 1, to: 2, leadingZeros: 9 } }))).toHaveLength(1);
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [{ primary: { kind: "letters", from: "A", to: "ZZZZZZZZ" }, capacity: 1 }],
+      }),
+    ).toHaveLength(1);
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [{ primary: { kind: "letters", from: "E", to: "A" }, capacity: 1 }],
+      }),
+    ).toHaveLength(1);
+    expect(errorsOf({ v: 2, groups: Array.from({ length: 201 }, () => one({})) })).toHaveLength(1);
+    expect(errorsOf({ v: 2, groups: [] })).toEqual([
+      { line: 0, message: "the layout has no boxes" },
+    ]);
+  });
+
+  it("rejects text that is not a layout", () => {
+    expect(parseLayout("{ nope").errors?.[0]?.message).toContain("not valid JSON");
+    expect(parseLayout('{"v": 1, "groups": []}').errors?.[0]?.line).toBe(0);
+    expect(parseLayout('{"v": 2, "groups": [null]}').errors?.[0]?.line).toBe(1);
+  });
+});
+
+describe("the old text", () => {
+  const text = `# boxes  capacity  flags
+A1-A2   60        reserved
+B1-B2   100
+B3      60        reserved   # a comment
+B4      100
+C1-C5   100
+D1-D6   100
+E1-E6   100
+`;
+
+  it("becomes groups, one for each line", () => {
+    const l = textToLayout("A1-A2 60 reserved\nB1-B2 100");
+    expect(l.spec).toEqual({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 2 },
+          capacity: 60,
+          reserved: true,
+        },
+        {
+          primary: { kind: "letters", from: "B", to: "B" },
+          secondary: { from: 1, to: 2 },
+          capacity: 100,
+        },
+      ],
+    });
+  });
+
+  it("gives the same boxes and slots as the JSON that it converts to", () => {
+    const old = textToLayout(text);
+    expect(old.errors).toBeUndefined();
+    const again = parseLayout(JSON.stringify(old.spec));
+    expect(again.boxes?.map((b) => [b.id, b.capacity, b.reserved, slots(b)[0]])).toEqual(
+      old.boxes?.map((b) => [b.id, b.capacity, b.reserved, slots(b)[0]]),
+    );
+    expect(again.boxes).toEqual(old.boxes);
+  });
+
+  it("keeps the old line numbers for a bad line and for a collision", () => {
+    expect(textToLayout("B1 1000\nB10 100").errors?.map((e) => e.line)).toEqual([2]);
+    expect(
+      textToLayout("A1 60\n\nB1\nC2-C1 10\nD1 10 bogus\nA1 5").errors?.map((e) => e.line),
+    ).toEqual([3, 4, 5, 6]);
+  });
+});
+
+describe("taken ranges", () => {
+  const boxes = boxesOf(real);
+
+  it("builds ranges from slot names", () => {
+    const t = takenFromSlots(boxes, ["A100", "A101", "A102", "A105", "A200", "Q100", "free text"]);
+    expect([...t.entries()]).toEqual([
+      [
+        "A1",
+        [
+          [0, 2],
+          [5, 5],
+        ],
+      ],
+      ["A2", [[0, 0]]],
+    ]);
+  });
+
+  it("fills a gap that only the ranges know", () => {
+    const taken = new Map<string, [number, number][]>([
+      ["A1", [[0, 59]]],
+      [
+        "A2",
+        [
+          [0, 4],
+          [6, 99],
+        ],
+      ],
+    ]);
+    expect(slot(nextSlot(boxes, filled([], null, taken), "fillGaps"))).toBe("A205");
+  });
+
+  it("appends after the highest taken position and ignores the gap", () => {
+    const taken = new Map<string, [number, number][]>([
+      ["A1", [[0, 59]]],
+      [
+        "A2",
+        [
+          [0, 4],
+          [7, 9],
+        ],
+      ],
+    ]);
+    expect(slot(nextSlot(boxes, filled([], null, taken), "append"))).toBe("A210");
+    expect(slot(nextSlot(boxes, filled([], "A204", taken), "append"))).toBe("A205");
+  });
+
+  it("skips a taken slot when it appends, and lets a freed slot back in", () => {
+    const taken = new Map<string, [number, number][]>([["A1", [[0, 9]]]]);
+    expect(slot(nextSlot(boxes, filled([], null, taken), "fillGaps"))).toBe("A110");
+    // A trade freed A103: kf.c removes it from its range.
+    const freed = new Map<string, [number, number][]>([
+      [
+        "A1",
+        [
+          [0, 2],
+          [4, 9],
+        ],
+      ],
+    ]);
+    expect(slot(nextSlot(boxes, filled([], null, freed), "fillGaps"))).toBe("A103");
+    expect(slot(nextSlot(boxes, filled([], null, freed), "append"))).toBe("A110");
+  });
+
+  it("works with both the set and the ranges", () => {
+    const taken = new Map<string, [number, number][]>([["A1", [[0, 9]]]]);
+    expect(slot(nextSlot(boxes, filled(["A110"], null, taken), "fillGaps"))).toBe("A111");
+  });
+});

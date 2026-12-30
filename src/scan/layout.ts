@@ -1,31 +1,103 @@
 /**
- * The box layout and the slot picker (ADR 0002). The user writes the layout
- * as text: one line for a box or a range of boxes, a capacity, and flags.
+ * The box layout and the slot picker (ADR 0002, amendment of 2026-12-30).
+ *
+ * A layout is a list of groups. A group makes boxes from a primary index
+ * (letters or numbers) and an optional secondary index (numbers). A slot is
+ *
+ *     prefix + primary + secondary + position + suffix
+ *
+ * The position starts at 0 and has the width of capacity - 1, at least 2
+ * digits. The layout is stored as JSON (`LayoutSpec`, `v: 2`). The old text
+ * format (one line for a box or a range of boxes, a capacity, and a flag)
+ * still reads, and `textToLayout` converts it:
  *
  *     # boxes   capacity  flags
  *     A1-A2     60        reserved
  *     B1-B2     100
  */
 
-export interface Box {
-  /** The box ID: letters and a number, for example "B2". */
-  id: string;
-  letters: string;
-  num: number;
+/** A letter index: "A".."E", or "AA".."AZ" (both ends have the same length). */
+export interface LetterRange {
+  kind: "letters";
+  from: string;
+  to: string;
+}
+
+/** A number index. `leadingZeros` is the least width: 2 makes "01". */
+export interface NumberRange {
+  kind: "numbers";
+  from: number;
+  to: number;
+  leadingZeros?: number;
+}
+
+export interface SecondaryRange {
+  from: number;
+  to: number;
+  leadingZeros?: number;
+}
+
+/** A group makes a box for each primary with each secondary. */
+export interface Group {
+  prefix?: string;
+  primary: LetterRange | NumberRange;
+  secondary?: SecondaryRange;
+  suffix?: string;
+  /** The decks in a box, 1 to maxCapacity. */
   capacity: number;
+  /** The capacity of single boxes, by box ID, where it differs from the group. */
+  perBox?: Record<string, number>;
+  /** A reserved group is not in the automatic fill. */
+  reserved?: boolean;
+}
+
+/** Positions of a box that Amasser never gives, both ends included. */
+export interface Blocked {
+  box: string;
+  from: number;
+  to: number;
+}
+
+/** The stored layout. */
+export interface LayoutSpec {
+  v: 2;
+  groups: Group[];
+  blocked?: Blocked[];
+}
+
+export interface Box {
+  /** The box ID: prefix, primary, secondary and suffix, for example "B2". */
+  id: string;
+  /** The start of each slot (prefix, primary, secondary) and its end (suffix). */
+  head: string;
+  tail: string;
+  capacity: number;
+  /** The capacity of the group, which a new box after the last one takes. */
+  baseCapacity: number;
   /** A reserved box is not in the automatic fill. */
   reserved: boolean;
+  /** The index of the group in the layout. */
+  group: number;
+  prefix: string;
+  suffix: string;
+  primary: string;
+  primaryNum: number | null;
+  primaryPad: number;
+  secondary: number | null;
+  secondaryPad: number;
+  /** Blocked position ranges, both ends included. */
+  blocked: [number, number][];
 }
 
 export interface LineError {
-  /** The line number, from 1. 0 is the whole text. */
+  /** The line number (text) or the group number (JSON), from 1. 0 is the whole layout. */
   line: number;
   message: string;
 }
 
 export type Layout =
-  | { boxes: Box[]; errors?: undefined }
-  | { boxes?: undefined; errors: LineError[] };
+  | { boxes: Box[]; spec: LayoutSpec; errors?: undefined }
+  | { boxes?: undefined; spec?: undefined; errors: LineError[] };
 
 /** The most boxes in a layout, so that "A1-A999999" does not make a huge list. */
 export const maxBoxes = 1000;
@@ -33,19 +105,323 @@ export const maxBoxes = 1000;
 /** The largest capacity of a box, so that a typo does not make a huge list. */
 export const maxCapacity = 10_000;
 
+/** The most groups, per-box capacities and blocked ranges in a layout. */
+export const maxGroups = 200;
+export const maxEntries = 1000;
+
+/** The longest prefix and suffix. */
+export const maxAffix = 8;
+
+const affixRe = /^[A-Z0-9._-]*$/;
+
 // At most 6 digits: a larger number is a typo, and 2^53 would not end a loop.
 const idRe = /^([A-Z]{1,8})(\d{1,6})$/;
 
-/** ParseLayout reads the layout text. It returns the boxes, or the errors with line numbers. */
-export const parseLayout = (text: string): Layout => {
+const maxNum = 999_999;
+
+const isInt = (n: unknown, min: number, max: number): n is number =>
+  typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
+
+const letterNum = (s: string): number => {
+  let n = 0;
+  for (const c of s) {
+    n = n * 26 + (c.charCodeAt(0) - 65);
+  }
+  return n;
+};
+
+const letterStr = (n: number, len: number): string => {
+  let s = "";
+  for (let i = 0; i < len; i++) {
+    s = String.fromCharCode(65 + (n % 26)) + s;
+    n = Math.floor(n / 26);
+  }
+  return s;
+};
+
+const pad = (n: number, width: number): string => String(n).padStart(width, "0");
+
+/** Width is the number of digits of a position: the digits of capacity - 1, at least 2. */
+const width = (b: Box): number => Math.max(2, String(b.capacity - 1).length);
+
+/** SlotOf is the slot of a position in a box: "B2" and 15 make "B215". */
+export const slotOf = (b: Box, pos: number): string =>
+  `${b.head}${String(pos).padStart(width(b), "0")}${b.tail}`;
+
+const isBlocked = (b: Box, pos: number): boolean =>
+  b.blocked.some(([f, t]) => pos >= f && pos <= t);
+
+/** Slots lists all the slots of a box in order, without the blocked ones. */
+export const slots = (b: Box): string[] =>
+  Array.from({ length: b.capacity }, (_, i) => i)
+    .filter((i) => !isBlocked(b, i))
+    .map((i) => slotOf(b, i));
+
+/** PosOf returns the position of a slot in a box, or null if it is not a slot of the box. */
+const posOf = (b: Box, slot: string): number | null => {
+  const w = width(b);
+  if (slot.length !== b.head.length + w + b.tail.length || !slot.startsWith(b.head)) {
+    return null;
+  }
+  if (!slot.endsWith(b.tail)) {
+    return null;
+  }
+  const d = slot.slice(b.head.length, b.head.length + w);
+  return /^\d+$/.test(d) && Number(d) < b.capacity ? Number(d) : null;
+};
+
+const headOf = (b: {
+  prefix: string;
+  primary: string;
+  secondary: number | null;
+  secondaryPad: number;
+}): string =>
+  `${b.prefix}${b.primary}${b.secondary === null ? "" : pad(b.secondary, b.secondaryPad)}`;
+
+/** Count returns the number of values of a primary index, or 0 if it is not valid. */
+const primaryCount = (p: Group["primary"]): number => {
+  if (p.kind === "letters") {
+    return letterNum(p.to) - letterNum(p.from) + 1;
+  }
+  return p.to - p.from + 1;
+};
+
+const checkGroup = (g: unknown): string | null => {
+  const o = g as Partial<Group> | null;
+  if (o === null || typeof o !== "object") {
+    return "the group is not an object";
+  }
+  for (const k of ["prefix", "suffix"] as const) {
+    const v = o[k];
+    if (v !== undefined && (typeof v !== "string" || v.length > maxAffix || !affixRe.test(v))) {
+      return `the ${k} is up to ${maxAffix} of A-Z 0-9 . _ -`;
+    }
+  }
+  // The JSON is untrusted: read the fields as unknown values.
+  const p = o.primary as
+    | { kind?: unknown; from?: unknown; to?: unknown; leadingZeros?: unknown }
+    | undefined;
+  if (p === undefined || p === null || typeof p !== "object") {
+    return "the group needs a primary index";
+  }
+  if (p.kind === "letters") {
+    const ok = (s: unknown): s is string => typeof s === "string" && /^[A-Z]{1,8}$/.test(s);
+    if (!ok(p.from) || !ok(p.to) || p.from.length !== p.to.length) {
+      return "a letter index is 1 to 8 capital letters, the same length at both ends";
+    }
+    if (letterNum(p.to) < letterNum(p.from)) {
+      return `the letter range ${p.from}-${p.to} goes down`;
+    }
+  } else if (p.kind === "numbers") {
+    if (!isInt(p.from, 0, maxNum) || !isInt(p.to, 0, maxNum) || p.to < p.from) {
+      return `a number index is a range from 0 to ${maxNum} that does not go down`;
+    }
+    if (p.leadingZeros !== undefined && !isInt(p.leadingZeros, 0, 6)) {
+      return "leadingZeros is a width from 0 to 6";
+    }
+  } else {
+    return 'the primary index is "letters" or "numbers"';
+  }
+  const s = o.secondary;
+  if (s !== undefined) {
+    if (s === null || typeof s !== "object") {
+      return "the secondary index is a number range";
+    }
+    if (!isInt(s.from, 0, maxNum) || !isInt(s.to, 0, maxNum) || s.to < s.from) {
+      return `the secondary index is a range from 0 to ${maxNum} that does not go down`;
+    }
+    if (s.leadingZeros !== undefined && !isInt(s.leadingZeros, 0, 6)) {
+      return "leadingZeros is a width from 0 to 6";
+    }
+  }
+  if (!isInt(o.capacity, 1, maxCapacity)) {
+    return `the capacity is a number from 1 to ${maxCapacity}`;
+  }
+  return null;
+};
+
+const expand = (g: Group, index: number): Box[] => {
+  const out: Box[] = [];
+  const prefix = g.prefix ?? "";
+  const suffix = g.suffix ?? "";
+  const p = g.primary;
+  const n = primaryCount(p);
+  for (let i = 0; i < n; i++) {
+    const primaryNum = p.kind === "numbers" ? p.from + i : null;
+    const primaryPad = p.kind === "numbers" ? (p.leadingZeros ?? 0) : 0;
+    const primary =
+      p.kind === "letters"
+        ? letterStr(letterNum(p.from) + i, p.from.length)
+        : pad(primaryNum as number, primaryPad);
+    const from = g.secondary?.from ?? 0;
+    const to = g.secondary?.to ?? 0;
+    for (let sec = from; sec <= to; sec++) {
+      const secondary = g.secondary === undefined ? null : sec;
+      const secondaryPad = g.secondary?.leadingZeros ?? 0;
+      const head = headOf({ prefix, primary, secondary, secondaryPad });
+      out.push({
+        id: `${head}${suffix}`,
+        head,
+        tail: suffix,
+        capacity: g.capacity,
+        baseCapacity: g.capacity,
+        reserved: g.reserved === true,
+        group: index,
+        prefix,
+        suffix,
+        primary,
+        primaryNum,
+        primaryPad,
+        secondary,
+        secondaryPad,
+        blocked: [],
+      });
+    }
+  }
+  return out;
+};
+
+/**
+ * Collides tells if two boxes can have the same slot name: "B1" with
+ * capacity 1000 and "B10" with capacity 100 both have "B1050". It is cheap
+ * for the many pairs that cannot collide, and walks the positions of one
+ * box for the few that can.
+ */
+const collides = (a: Box, b: Box): boolean => {
+  if (width(a) + a.head.length + a.tail.length !== width(b) + b.head.length + b.tail.length) {
+    return false;
+  }
+  if (!a.head.startsWith(b.head) && !b.head.startsWith(a.head)) {
+    return false;
+  }
+  for (let pos = 0; pos < a.capacity; pos++) {
+    if (posOf(b, slotOf(a, pos)) !== null) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Compile checks a layout and makes its boxes. An error names the group
+ * (the line is the group number, from 1).
+ */
+export const compile = (spec: LayoutSpec): Layout => {
+  const errors: LineError[] = [];
+  const err = (line: number, message: string) => {
+    if (!errors.some((e) => e.line === line)) {
+      errors.push({ line, message });
+    }
+  };
+  if (spec.groups.length === 0) {
+    return { errors: [{ line: 0, message: "the layout has no boxes" }] };
+  }
+  if (spec.groups.length > maxGroups) {
+    return { errors: [{ line: 0, message: `the layout has more than ${maxGroups} groups` }] };
+  }
   const boxes: Box[] = [];
+  const byId = new Map<string, Box>();
+  spec.groups.forEach((g, gi) => {
+    const line = gi + 1;
+    const bad = checkGroup(g);
+    if (bad !== null) {
+      err(line, bad);
+      return;
+    }
+    const sec = g.secondary === undefined ? 1 : g.secondary.to - g.secondary.from + 1;
+    if (boxes.length + primaryCount(g.primary) * sec > maxBoxes) {
+      err(line, `the layout has more than ${maxBoxes} boxes`);
+      return;
+    }
+    const made = expand(g, gi);
+    const dup = made.find((b) => byId.has(b.id));
+    if (dup !== undefined) {
+      err(line, `box ${dup.id} is already in the layout`);
+      return;
+    }
+    const entries = Object.entries(g.perBox ?? {});
+    if (entries.length > maxEntries) {
+      err(line, `more than ${maxEntries} boxes with their own capacity`);
+      return;
+    }
+    for (const [id, cap] of entries) {
+      const b = made.find((x) => x.id === id);
+      if (b === undefined) {
+        err(line, `perBox names box ${id}, which is not in this group`);
+      } else if (!isInt(cap, 1, maxCapacity)) {
+        err(line, `the capacity of box ${id} is a number from 1 to ${maxCapacity}`);
+      } else {
+        b.capacity = cap;
+      }
+    }
+    for (const b of made) {
+      byId.set(b.id, b);
+      boxes.push(b);
+    }
+  });
+  const blocked = spec.blocked ?? [];
+  if (blocked.length > maxEntries) {
+    err(0, `more than ${maxEntries} blocked ranges`);
+  }
+  for (const r of blocked.slice(0, maxEntries)) {
+    const b = typeof r?.box === "string" ? byId.get(r.box) : undefined;
+    if (b === undefined) {
+      err(0, `a blocked range names box ${String(r?.box)}, which is not in the layout`);
+    } else if (
+      !isInt(r.from, 0, b.capacity - 1) ||
+      !isInt(r.to, 0, b.capacity - 1) ||
+      r.to < r.from
+    ) {
+      err(0, `the blocked range of box ${b.id} is positions from 0 to ${b.capacity - 1}`);
+    } else {
+      b.blocked.push([r.from, r.to]);
+    }
+  }
+  if (errors.length === 0) {
+    for (let j = 1; j < boxes.length; j++) {
+      const b = boxes[j] as Box;
+      const a = boxes.slice(0, j).find((x) => collides(x, b));
+      if (a !== undefined) {
+        err(b.group + 1, `box ${b.id} and box ${a.id} would have the same slot names`);
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return { errors: errors.sort((x, y) => x.line - y.line) };
+  }
+  return { boxes, spec };
+};
+
+/** ReadSpec checks the shape of a stored layout, and returns it or an error. */
+export const readSpec = (v: unknown): { spec: LayoutSpec } | { errors: LineError[] } => {
+  const o = v as Partial<LayoutSpec> | null;
+  if (o === null || typeof o !== "object" || o.v !== 2 || !Array.isArray(o.groups)) {
+    return { errors: [{ line: 0, message: 'the layout is not {"v": 2, "groups": [...]}' }] };
+  }
+  if (o.blocked !== undefined && !Array.isArray(o.blocked)) {
+    return { errors: [{ line: 0, message: "blocked is a list" }] };
+  }
+  return { spec: o as LayoutSpec };
+};
+
+interface TextRead {
+  spec: LayoutSpec;
+  /** The line of each group. */
+  lines: number[];
+  errors: LineError[];
+}
+
+/** ReadText reads the old text format into groups, with the errors of its lines. */
+const readText = (text: string): TextRead => {
+  const groups: Group[] = [];
+  const lines: number[] = [];
   const errors: LineError[] = [];
   const seen = new Set<string>();
-  const boxLine: number[] = [];
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
+  let count = 0;
+  const rows = text.split(/\r?\n/);
+  for (let i = 0; i < rows.length; i++) {
     const line = i + 1;
-    const body = (lines[i] ?? "").split("#")[0]?.trim() ?? "";
+    const body = (rows[i] ?? "").split("#")[0]?.trim() ?? "";
     if (body === "") {
       continue;
     }
@@ -82,17 +458,14 @@ export const parseLayout = (text: string): Layout => {
       err(`unknown flag "${bad}": the only flag is reserved`);
       continue;
     }
-    if (boxes.length + (to - from + 1) > maxBoxes) {
+    if (count + (to - from + 1) > maxBoxes) {
       err(`the layout has more than ${maxBoxes} boxes`);
       continue;
     }
-    const capacity = Number(cap);
-    const reserved = flags.length > 0;
     let dup = false;
     for (let n = from; n <= to; n++) {
-      const id = `${letters}${n}`;
-      if (seen.has(id)) {
-        err(`box ${id} is already in the layout`);
+      if (seen.has(`${letters}${n}`)) {
+        err(`box ${letters}${n} is already in the layout`);
         dup = true;
         break;
       }
@@ -101,107 +474,193 @@ export const parseLayout = (text: string): Layout => {
       continue;
     }
     for (let n = from; n <= to; n++) {
-      const id = `${letters}${n}`;
-      seen.add(id);
-      boxes.push({ id, letters, num: n, capacity, reserved });
-      boxLine.push(line);
+      seen.add(`${letters}${n}`);
     }
+    count += to - from + 1;
+    const g: Group = {
+      primary: { kind: "letters", from: letters, to: letters },
+      secondary: { from, to },
+      capacity: Number(cap),
+    };
+    if (flags.length > 0) {
+      g.reserved = true;
+    }
+    groups.push(g);
+    lines.push(line);
   }
-  for (let j = 1; j < boxes.length; j++) {
-    const b = boxes[j] as Box;
-    const a = boxes.slice(0, j).find((x) => collides(x, b) || collides(b, x));
-    if (a !== undefined && !errors.some((e) => e.line === boxLine[j])) {
-      errors.push({
-        line: boxLine[j] as number,
-        message: `box ${b.id} and box ${a.id} would have the same slot names`,
-      });
+  return { spec: { v: 2, groups }, lines, errors };
+};
+
+/**
+ * TextToLayout converts the old text format to the stored layout. It
+ * returns the errors with line numbers, or the layout and its boxes.
+ */
+export const textToLayout = (text: string): Layout => {
+  const r = readText(text);
+  const errors = [...r.errors];
+  if (r.spec.groups.length === 0) {
+    return errors.length > 0
+      ? { errors }
+      : { errors: [{ line: 0, message: "the layout has no boxes" }] };
+  }
+  const made = compile(r.spec);
+  if (made.errors !== undefined) {
+    for (const e of made.errors) {
+      const line = e.line === 0 ? 0 : (r.lines[e.line - 1] as number);
+      if (!errors.some((x) => x.line === line)) {
+        errors.push({ line, message: e.message });
+      }
     }
   }
   if (errors.length > 0) {
     return { errors: errors.sort((x, y) => x.line - y.line) };
   }
-  if (boxes.length === 0) {
-    return { errors: [{ line: 0, message: "the layout has no boxes" }] };
-  }
-  return { boxes };
+  return made;
 };
-
-/** Width is the number of digits of a position: the digits of capacity - 1, at least 2. */
-const width = (b: Box): number => Math.max(2, String(b.capacity - 1).length);
-
-/** SlotOf is the slot of a position in a box: "B2" and 15 make "B215". */
-export const slotOf = (b: Box, pos: number): string =>
-  `${b.id}${String(pos).padStart(width(b), "0")}`;
-
-/** Slots lists all slots of a box in order. */
-export const slots = (b: Box): string[] =>
-  Array.from({ length: b.capacity }, (_, i) => slotOf(b, i));
 
 /**
- * Collides tells if a box a and a box b with the same letters can have the
- * same slot name: "B1" with capacity 1000 and "B10" with capacity 100 both
- * have "B1050". The ID of b is the ID of a plus the digits s, and then a
- * position of a is s and a position of b.
+ * ParseLayout reads a layout setting: the JSON of version 2 (text that
+ * starts with "{") or the old text. It returns the boxes, or the errors.
  */
-const collides = (a: Box, b: Box): boolean => {
-  if (a.letters !== b.letters || b.id.length <= a.id.length || !b.id.startsWith(a.id)) {
-    return false;
+export const parseLayout = (text: string): Layout => {
+  if (!text.trimStart().startsWith("{")) {
+    return textToLayout(text);
   }
-  const s = b.id.slice(a.id.length);
-  return width(a) === s.length + width(b) && Number(s) * 10 ** width(b) < a.capacity;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return { errors: [{ line: 0, message: "the layout is not valid JSON" }] };
+  }
+  const r = readSpec(v);
+  return "errors" in r ? { errors: r.errors } : compile(r.spec);
 };
 
-/** The slots that are in use, and the last slot that an automatic fill gave. */
+/** The taken positions of each box (by box ID) as sorted ranges, both ends included. */
+export type Taken = ReadonlyMap<string, readonly (readonly [number, number])[]>;
+
+/**
+ * TakenFromSlots makes the taken ranges of a box list from slot names: what
+ * kf.c keeps for each box, and what a device builds from its own copies.
+ */
+export const takenFromSlots = (boxes: readonly Box[], names: Iterable<string>): Taken => {
+  const pos = new Map<string, number[]>();
+  for (const s of names) {
+    for (const b of boxes) {
+      const p = posOf(b, s);
+      if (p !== null) {
+        const list = pos.get(b.id) ?? [];
+        list.push(p);
+        pos.set(b.id, list);
+        break;
+      }
+    }
+  }
+  const out = new Map<string, [number, number][]>();
+  for (const [id, list] of pos) {
+    const ranges: [number, number][] = [];
+    for (const p of [...new Set(list)].sort((x, y) => x - y)) {
+      const last = ranges[ranges.length - 1];
+      if (last !== undefined && last[1] + 1 === p) {
+        last[1] = p;
+      } else {
+        ranges.push([p, p]);
+      }
+    }
+    out.set(id, ranges);
+  }
+  return out;
+};
+
+/**
+ * The slots that are in use, and the last slot that an automatic fill gave.
+ * `taken` holds more taken positions as ranges per box (what kf.c keeps).
+ */
 export interface Filled {
   used: ReadonlySet<string>;
   last: string | null;
+  taken?: Taken;
 }
 
 export type Mode = "append" | "fillGaps" | { reserved: string };
 
 export type Pick = { slot: string; box: Box; newBox: boolean } | { error: string };
 
+const inTaken = (f: Filled, b: Box, pos: number): boolean =>
+  (f.taken?.get(b.id) ?? []).some(([from, to]) => pos >= from && pos <= to);
+
+/** Free tells if a position can be given: not blocked, not in use, not taken. */
+const free = (f: Filled, b: Box, pos: number): boolean =>
+  !isBlocked(b, pos) && !f.used.has(slotOf(b, pos)) && !inTaken(f, b, pos);
+
 /**
  * The fill order: the boxes of the layout without the reserved ones, then
- * the new boxes. A new box has the letters and the capacity of the last box
- * of the fill order and the next free number (E6 gives E7).
+ * the new boxes. A new box has the group of the last box of the fill order,
+ * its capacity, and the next free index (E6 gives E7). A box with no
+ * secondary index counts up its number primary instead; with neither, the
+ * layout cannot start a new box.
  */
 class Order {
   readonly auto: Box[];
   private readonly base: Box;
-  private readonly top: number;
+  private readonly top: number | null;
 
   constructor(layout: readonly Box[]) {
     this.auto = layout.filter((b) => !b.reserved);
     this.base = this.auto[this.auto.length - 1] as Box;
-    this.top = Math.max(...layout.filter((b) => b.letters === this.base.letters).map((b) => b.num));
+    const same = layout.filter((b) => this.family(b) === this.family(this.base));
+    const value = (b: Box) => (b.secondary !== null ? b.secondary : b.primaryNum);
+    const top = Math.max(...same.map((b) => value(b) ?? -1));
+    this.top = top < 0 ? null : top;
   }
 
-  /** At returns the box at index i of the fill order. */
-  at(i: number): Box {
+  /** Family is what the boxes of a new-box run share: the ID without the counting index. */
+  private family(b: Box): string {
+    return b.secondary !== null
+      ? `${b.prefix}|${b.primary}|${b.suffix}`
+      : `${b.prefix}|${b.suffix}|${b.primaryNum === null ? b.primary : ""}`;
+  }
+
+  /** At returns the box at index i of the fill order, or null if no box can follow. */
+  at(i: number): Box | null {
     if (i < this.auto.length) {
       return this.auto[i] as Box;
     }
-    const num = this.top + (i - this.auto.length) + 1;
-    return { ...this.base, num, id: `${this.base.letters}${num}`, reserved: false };
+    if (this.top === null) {
+      return null;
+    }
+    const n = this.top + (i - this.auto.length) + 1;
+    const b = this.base;
+    const made: Box =
+      b.secondary !== null
+        ? { ...b, secondary: n }
+        : { ...b, primaryNum: n, primary: pad(n, b.primaryPad) };
+    made.head = headOf(made);
+    made.id = `${made.head}${made.suffix}`;
+    made.capacity = b.baseCapacity;
+    made.blocked = [];
+    made.reserved = false;
+    return made;
   }
 
   /** Locate returns the index of the box and the position of a slot, or null. */
   locate(slot: string): { i: number; pos: number } | null {
     for (let i = 0; i < this.auto.length; i++) {
-      const b = this.auto[i] as Box;
-      const rest = slot.slice(b.id.length);
-      if (slot.startsWith(b.id) && rest.length === width(b) && /^\d+$/.test(rest)) {
-        const pos = Number(rest);
-        if (pos < b.capacity) {
-          return { i, pos };
-        }
+      const pos = posOf(this.auto[i] as Box, slot);
+      if (pos !== null) {
+        return { i, pos };
       }
     }
-    const w = width(this.base);
-    const m = new RegExp(`^${this.base.letters}(\\d+)(\\d{${w}})$`).exec(slot);
+    if (this.top === null) {
+      return null;
+    }
+    const b = this.base;
+    const w = width({ ...b, capacity: b.baseCapacity });
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
+    const lead = b.secondary !== null ? `${b.prefix}${b.primary}` : b.prefix;
+    const m = new RegExp(`^${esc(lead)}(\\d+)(\\d{${w}})${esc(b.suffix)}$`).exec(slot);
     const num = m === null ? 0 : Number(m[1]);
-    if (m !== null && num > this.top && Number(m[2]) < this.base.capacity) {
+    if (m !== null && num > this.top && Number(m[2]) < b.baseCapacity && b.secondary !== null) {
       return { i: this.auto.length + (num - this.top) - 1, pos: Number(m[2]) };
     }
     return null;
@@ -213,11 +672,13 @@ class Order {
  *
  * - append: the slot after filled.last, then the next box of the fill order,
  *   then a new box (E6 gives E7). It does not go back to gaps. It skips a
- *   slot that is in use. If filled.last is not in the fill order (a reserved
- *   box, free text), it starts after the highest slot in use. A caller that
- *   fills a reserved box does not change filled.last.
+ *   slot that is in use, taken or blocked. If filled.last is not in the
+ *   fill order (a reserved box, free text), it starts after the highest slot
+ *   in use or taken. A caller that fills a reserved box does not change
+ *   filled.last.
  * - fillGaps: the lowest free slot of the fill order.
- * - { reserved: box }: the slot after the highest slot in use of that box.
+ * - { reserved: box }: the slot after the highest slot in use, taken or
+ *   blocked of that box.
  *
  * The reserved boxes are never in the automatic fill.
  */
@@ -229,7 +690,7 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
       return { error: `box ${id} is not in the layout` };
     }
     let pos = box.capacity;
-    while (pos > 0 && !filled.used.has(slotOf(box, pos - 1))) {
+    while (pos > 0 && free(filled, box, pos - 1)) {
       pos--;
     }
     if (pos >= box.capacity) {
@@ -245,16 +706,21 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
   let i = 0;
   let pos = 0;
   if (mode === "append") {
-    const at = filled.last === null ? null : order.locate(filled.last);
-    let start = at;
+    let start = filled.last === null ? null : order.locate(filled.last);
     if (start === null) {
+      const later = (l: { i: number; pos: number }) =>
+        start === null || l.i > start.i || (l.i === start.i && l.pos > start.pos);
       for (const s of filled.used) {
         const l = order.locate(s);
-        if (
-          l !== null &&
-          (start === null || l.i > start.i || (l.i === start.i && l.pos > start.pos))
-        ) {
+        if (l !== null && later(l)) {
           start = l;
+        }
+      }
+      for (const [id, ranges] of filled.taken ?? []) {
+        const at = order.auto.findIndex((b) => b.id === id);
+        const top = ranges.reduce((m, r) => Math.max(m, r[1]), -1);
+        if (at >= 0 && top >= 0 && later({ i: at, pos: top })) {
+          start = { i: at, pos: top };
         }
       }
     }
@@ -265,10 +731,12 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
   }
   for (;;) {
     const b = order.at(i);
+    if (b === null) {
+      return { error: "the layout is full and cannot start a new box" };
+    }
     for (; pos < b.capacity; pos++) {
-      const slot = slotOf(b, pos);
-      if (!filled.used.has(slot)) {
-        return { slot, box: b, newBox: i >= order.auto.length && pos === 0 };
+      if (free(filled, b, pos)) {
+        return { slot: slotOf(b, pos), box: b, newBox: i >= order.auto.length && pos === 0 };
       }
     }
     i++;
