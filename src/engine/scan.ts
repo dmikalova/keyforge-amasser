@@ -41,12 +41,19 @@ export const desktopEngine = (
   settings: { get(): Promise<ScanSettings>; set(s: ScanSettings): Promise<void> },
 ): ScanEngine => ({
   scan: async (t, opts) => q.scan(text(t, 2_000), parseOpts(opts)),
-  queue: () => Promise.resolve(q.queue()),
+  // A worker that just started has not read its storage: wait for it.
+  queue: async () => {
+    await q.load();
+    return q.queue();
+  },
   retry: async (id) => q.retry(text(id, 32)),
   retryAll: () => q.retryAll(),
   dismissAll: () => q.dismissAll(),
   dismiss: async (id) => q.dismiss(text(id, 32)),
-  status: () => Promise.resolve(q.status()),
+  status: async () => {
+    await q.load();
+    return q.status();
+  },
   linkClone: async (copyId, target) => {
     // The page sends any value: check it.
     const to: unknown = target;

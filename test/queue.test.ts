@@ -1845,3 +1845,72 @@ describe("dismiss all and the counts of the status (T-81)", () => {
     expect(await e.status()).toMatchObject({ retryable: 0, dismissable: 0 });
   });
 });
+
+describe("review fixes of the name and the status (T-80, T-81)", () => {
+  const id = "8e1f2a3b-0000-4000-8000-123456789abc";
+  const url = `https://www.keyforgegame.com/deck-details/${id}`;
+  const named = (): RegisterResult => ({ kind: "owned", deckId: id, name: "The Deck" });
+
+  it("keeps the name when a code joins a deck URL (add), and a rescan shows it", async () => {
+    const w = world(named);
+    const q = w.make();
+    await q.scan(url, add);
+    await q.idle();
+    expect(q.allCopies()[0]?.name ?? null).toBeNull();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const copies = q.allCopies().filter((c) => c.slot !== null);
+    expect(copies).toHaveLength(1);
+    expect(copies[0]?.name).toBe("The Deck");
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue().at(-1)?.name).toBe("The Deck");
+  });
+
+  it("keeps the name when a deck URL refiles a named copy", async () => {
+    const w = world(named);
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    await q.scan(url, { mode: "refile", fileAway: true });
+    await q.idle();
+    const copies = q.allCopies().filter((c) => c.slot !== null);
+    expect(copies).toHaveLength(1);
+    expect(copies[0]?.name).toBe("The Deck");
+    expect(q.queue().at(-1)?.name).toBe("The Deck");
+  });
+
+  it("gives the name to an older failed scan that a later scan completes", async () => {
+    let bad = true;
+    const w = world((c) =>
+      bad
+        ? { kind: "error", status: 500, retryAfterMs: null }
+        : ({ ...created(c), name: "N" } as RegisterResult),
+    );
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    bad = false;
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue().map((i) => i.name)).toEqual(["N", "N"]);
+  });
+
+  it("counts a stored queue right after a restart, through the engine", async () => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    const w = world(() => ({ kind: "error", status: 500, retryAfterMs: null }));
+    const first = w.make();
+    await first.scan(codeN(1), add);
+    await first.idle();
+    const e = desktopEngine(w.make(), {
+      get: () => Promise.resolve({ layout, fillGaps: false }),
+      set: () => Promise.resolve(),
+    });
+    expect(await e.status()).toMatchObject({ retryable: 1, dismissable: 1 });
+    const e2 = desktopEngine(w.make(), {
+      get: () => Promise.resolve({ layout, fillGaps: false }),
+      set: () => Promise.resolve(),
+    });
+    expect(await e2.queue()).toHaveLength(1);
+  });
+});

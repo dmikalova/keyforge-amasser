@@ -76,11 +76,12 @@ jobs:
         run: |
           tag="ext-v$VERSION"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" --clobber "keyforge-amasser-$VERSION.zip" "keyforge-amasser-$VERSION-source.zip"
+            gh release upload "$tag" --clobber "keyforge-amasser-$VERSION.zip" "keyforge-amasser-$VERSION-firefox.zip" "keyforge-amasser-$VERSION-source.zip"
           else
             gh release create "$tag" --target "$GITHUB_SHA" --title "Amasser $VERSION" \
-              --notes "Amasser $VERSION for the Chrome Web Store and Firefox Add-ons." \
-              "keyforge-amasser-$VERSION.zip" "keyforge-amasser-$VERSION-source.zip"
+              --notes "Amasser $VERSION: the Chrome zip, the Firefox zip and the source." \
+              "keyforge-amasser-$VERSION.zip" "keyforge-amasser-$VERSION-firefox.zip" \
+              "keyforge-amasser-$VERSION-source.zip"
           fi
 
       - name: GCP Authn

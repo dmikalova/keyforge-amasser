@@ -40,9 +40,16 @@ export const deckName = (v: unknown): string | null => {
   if (typeof v !== "string") {
     return null;
   }
+  // Control, zero-width and bidi override characters would change how the name reads.
   // eslint-disable-next-line no-control-regex
-  const t = v.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
-  return t === "" ? null : t.slice(0, maxDeckName);
+  const bad = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+  const t = v.replace(bad, " ").trim();
+  // Do not cut a surrogate pair in two.
+  const cut = t
+    .slice(0, maxDeckName)
+    .replace(/[\ud800-\udbff]$/, "")
+    .trim();
+  return cut === "" ? null : cut;
 };
 
 /** The deck of a code on MV: its UUID and its name. */

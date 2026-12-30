@@ -1121,6 +1121,7 @@ export class ScanQueue {
           o.code = null;
           o.item.status = status;
           o.item.deckId = deckId;
+          o.item.name = e.item.name;
           o.item.message = "Done by a later scan";
         }
       }
@@ -1142,6 +1143,7 @@ export class ScanQueue {
     }
     if (e.opts.mode === "add" || !e.opts.fileAway) {
       other.hash ??= copy.hash;
+      other.name ??= copy.name ?? null;
       other.status = copy.status;
       other.dirty = true;
       await this.drop(copy, other);
@@ -1150,6 +1152,7 @@ export class ScanQueue {
       return other;
     }
     copy.hash ??= other.hash;
+    copy.name ??= other.name ?? null;
     copy.history.unshift(...other.history);
     await this.drop(other, copy);
     return copy;

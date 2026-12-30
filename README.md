@@ -66,3 +66,5 @@ vp run pack    # the zips for the stores: Chrome, and Firefox (firefox/ has its 
 ```
 
 Load the unpacked extension in Chrome: open `chrome://extensions`, turn on "Developer mode", click "Load unpacked", and pick this directory. After a new build, click the reload button of the extension.
+
+To load it in Firefox from a checkout, run `vp run pack` and load `firefox/` (`about:debugging`, "This Firefox", "Load Temporary Add-on", pick `firefox/manifest.json`). Chrome loads the repo root.

@@ -365,3 +365,14 @@ describe("the deck name from MV", () => {
     expect(await mvWith(() => json(404, {})).mv.deckForCode(code)).toBeNull();
   });
 });
+
+describe("deckName hardening", () => {
+  it("strips bidi and zero-width characters and keeps a surrogate pair whole", async () => {
+    const { deckName } = await import("../src/sites/mv.ts");
+    expect(deckName("a\u202eb\u200bc\ufeffd")).toBe("a b c d");
+    const cut = deckName(`${"x".repeat(119)}😀`);
+    expect(cut).toBe("x".repeat(119));
+    expect(deckName("😀".repeat(100))?.length).toBeLessThanOrEqual(120);
+    expect(deckName("\u200b\u202e")).toBeNull();
+  });
+});
