@@ -153,6 +153,16 @@ const kfcToken = async (): Promise<string> => {
   return a.token;
 };
 
+// A wait of the queue can be long (a 429 doubles it up to 2 min). A timer does
+// not keep the service worker alive, so the wait is in steps of 20 s with an
+// extension API call after each step.
+const keepAlive = async (ms: number): Promise<void> => {
+  for (let left = ms; left > 0; left -= 20_000) {
+    await sleep(Math.min(left, 20_000));
+    await chrome.runtime.getPlatformInfo();
+  }
+};
+
 const scanQueue = new ScanQueue({
   kv: chrome.storage.local as unknown as KV,
   mv: new Mv(f),
@@ -168,7 +178,7 @@ const scanQueue = new ScanQueue({
   token: async () => ((await hasAccess("mv")) ? engineMvToken() : null),
   settings: scanSettings,
   now: Date.now,
-  sleep,
+  sleep: keepAlive,
 });
 const scanEngine = desktopEngine(scanQueue, {
   get: scanSettings,
@@ -459,6 +469,7 @@ const handle = async (r: Request): Promise<unknown> => {
       for (const a of await store.accounts("kfc")) {
         await kfc.revoke(a.token).catch(() => {});
       }
+      await scanQueue.reset();
       await store.clear();
       // The sync area holds the settings of Amasser 1, which init would move back.
       await chrome.storage.sync.clear();
@@ -484,6 +495,7 @@ const handle = async (r: Request): Promise<unknown> => {
           // A failed revoke still forgets the token. The account page can end the session.
           await kfc.revoke(a.token).catch(() => {});
         }
+        await scanQueue.forgetCopies();
       }
       await store.removeAccount(r.site, r.id);
       return state();
@@ -495,6 +507,7 @@ const handle = async (r: Request): Promise<unknown> => {
           await kfc.revoke(a.token).catch(() => {});
         }
         if (a.id !== u.id) {
+          await scanQueue.forgetCopies();
           await store.removeAccount("kfc", a.id);
         }
       }

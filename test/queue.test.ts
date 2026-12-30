@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { AuthError } from "../src/http.ts";
 import { codeHash } from "../src/scan/code.ts";
+import { parseLayout } from "../src/scan/layout.ts";
 import {
   type Copy,
   type KfcScan,
@@ -588,5 +589,43 @@ describe("scan answer", () => {
     const item = await w.make().scan(codeN(1), add);
     expect(item.status).toBe("queued");
     expect(item.slot).toBe("B100");
+  });
+});
+
+describe("bridge review fixes", () => {
+  it("ends on a huge box number", () => {
+    expect(parseLayout("A9007199254740993 10").errors?.[0]?.line).toBe(1);
+    expect(parseLayout("A9007199254740990-A9007199254740993 10").errors?.[0]?.line).toBe(1);
+    expect(parseLayout("A1234567 10").errors?.[0]?.line).toBe(1);
+    expect(parseLayout("A999999 10").errors).toBeUndefined();
+  });
+
+  it("forgets the queue and the codes on reset", async () => {
+    const w = world((c) => created(c));
+    w.tokenOk.on = false;
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(JSON.stringify(w.kv.data)).toContain(codeN(1));
+    await q.reset();
+    expect(q.queue()).toEqual([]);
+    expect(JSON.stringify(w.kv.data)).not.toContain(codeN(1));
+    w.tokenOk.on = true;
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue().map((i) => i.id)).toEqual(["1"]);
+    expect(w.mvCalls.map((c) => c.code)).toEqual([codeN(2)]);
+  });
+
+  it("does not send the copies of an old kf.c account to a new one", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.allCopies()).toHaveLength(1);
+    await q.forgetCopies();
+    expect(q.allCopies()).toHaveLength(0);
+    const again = await q.scan(codeN(1), add);
+    expect(again.slot).toBe("B100");
   });
 });

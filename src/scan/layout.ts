@@ -33,7 +33,8 @@ export const maxBoxes = 1000;
 /** The largest capacity of a box, so that a typo does not make a huge list. */
 export const maxCapacity = 10_000;
 
-const idRe = /^([A-Z]+)(\d+)$/;
+// At most 6 digits: a larger number is a typo, and 2^53 would not end a loop.
+const idRe = /^([A-Z]{1,8})(\d{1,6})$/;
 
 /** ParseLayout reads the layout text. It returns the boxes, or the errors with line numbers. */
 export const parseLayout = (text: string): Layout => {

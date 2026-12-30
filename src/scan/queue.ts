@@ -207,6 +207,33 @@ export class ScanQueue {
     return this.entries.map((e) => ({ ...e.item }));
   }
 
+  /**
+   * Reset forgets the queue and the copies, in memory and in the storage
+   * (Reset all data). A call of MV that is on its way ends, but nothing is
+   * written back.
+   */
+  async reset(): Promise<void> {
+    this.entries = [];
+    this.copies = new Map();
+    this.state = idle();
+    this.paused = false;
+    this.loaded = Promise.resolve();
+    await this.d.kv.remove(Object.values(key));
+  }
+
+  /**
+   * ForgetCopies drops the copies and the changes that kf.c did not get. Call
+   * it when the kf.c account goes or changes, so that the copies of one user
+   * never go to another one. The scans in the queue stay.
+   */
+  async forgetCopies(): Promise<void> {
+    await this.load();
+    this.copies = new Map();
+    this.state.deleted = [];
+    this.state.lastSlot = null;
+    await this.save();
+  }
+
   /** Idle resolves when the queue has nothing to do now. */
   async idle(): Promise<void> {
     while (this.loop !== null) {
