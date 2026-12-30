@@ -264,7 +264,8 @@ export class Kfc {
    * untracked, so that kf.c releases the position it had.
    */
   async saveCopy(refresh: string, c: Copy, signal?: AbortSignal): Promise<void> {
-    const { dirty: _dirty, synced: _synced, tracked: _tracked, box, pos, ...body } = c;
+    // name stays on this device: kf.c gets no deck name.
+    const { dirty: _dirty, synced: _synced, tracked: _tracked, name: _name, box, pos, ...body } = c;
     // The server keeps the newest rows: send no more than it keeps.
     const history = c.history.slice(-copyHistory);
     const tracked =

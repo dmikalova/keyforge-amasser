@@ -33,7 +33,7 @@ const claimed = "Master Vault Deck ownership of this deck is claimed by another 
 describe("Mv.register", () => {
   it("returns the UUID of a 201 and sends the code to MV", async () => {
     const { mv, seen } = mvWith(() => json(201, { data: { id: "uuid-1", name: "x" } }));
-    expect(await mv.register("tok", code)).toEqual({ kind: "owned", deckId: "uuid-1" });
+    expect(await mv.register("tok", code)).toEqual({ kind: "owned", deckId: "uuid-1", name: "x" });
     expect(seen[0]?.url).toBe("https://www.keyforgegame.com/api/decks/v2/");
     expect(seen[0]?.init?.body).toBe(JSON.stringify({ code }));
     const h = seen[0]?.init?.headers as Record<string, string>;
@@ -335,5 +335,33 @@ describe("review fixes", () => {
     expect(slot(nextSlot(l, { used: new Set(), last: null }, "append"))).toBe(
       "error: the layout has no box for the automatic fill",
     );
+  });
+});
+
+describe("the deck name from MV", () => {
+  it("is cleaned: a string, no control characters, at most 120 characters, else null", async () => {
+    const long = "n".repeat(300);
+    const a = await mvWith(() => json(201, { data: { id: "u", name: `${long}` } })).mv.register(
+      "t",
+      code,
+    );
+    expect(a).toMatchObject({ kind: "owned", name: "n".repeat(120) });
+    const b = await mvWith(() => json(201, { data: { id: "u", name: "a\nb\u0000c" } })).mv.register(
+      "t",
+      code,
+    );
+    expect(b).toMatchObject({ name: "a b c" });
+    for (const name of [5, null, {}, "  ", undefined]) {
+      expect(
+        await mvWith(() => json(201, { data: { id: "u", name } })).mv.register("t", code),
+      ).toMatchObject({ kind: "owned", name: null });
+    }
+  });
+
+  it("comes with the deck of the codes route", async () => {
+    const a = mvWith(() => json(200, { data: { id: "uuid-2", name: "The Deck" } }));
+    expect(await a.mv.deckForCode(code)).toEqual({ id: "uuid-2", name: "The Deck" });
+    expect(await a.mv.deckIdForCode(code)).toBe("uuid-2");
+    expect(await mvWith(() => json(404, {})).mv.deckForCode(code)).toBeNull();
   });
 });

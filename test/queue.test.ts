@@ -49,9 +49,9 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       const a = answers(code, ++n);
       return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
     },
-    deckIdForCode: (code) => {
+    deckForCode: (code) => {
       mvCalls.push({ at: t, kind: "codes", code });
-      return Promise.resolve(uuidOf(code));
+      return Promise.resolve({ id: uuidOf(code), name: `Deck ${uuidOf(code)}` });
     },
   };
   const spy =
@@ -456,15 +456,15 @@ describe("ScanQueue review fixes", () => {
 
   it("does not mark a 409 without a deck ID as owned, and keeps the code to retry", async () => {
     const w = world(() => owned409);
-    const real = w.mv.deckIdForCode.bind(w.mv);
-    w.mv.deckIdForCode = () => Promise.resolve(null);
+    const real = w.mv.deckForCode.bind(w.mv);
+    w.mv.deckForCode = () => Promise.resolve(null);
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
     expect(q.queue()[0]?.status).toBe("error");
     expect(w.mined).toEqual([]);
     expect(JSON.stringify(w.kv.data["scan.queue"])).toContain(codeN(1));
-    w.mv.deckIdForCode = real;
+    w.mv.deckForCode = real;
     await q.retryAll();
     await q.idle();
     expect(q.queue()[0]?.status).toBe("owned");
@@ -507,9 +507,11 @@ describe("ScanQueue review fixes", () => {
     const { MvRateLimit } = await import("../src/sites/mv.ts");
     const w = world(() => owned409);
     const at: number[] = [];
-    w.mv.deckIdForCode = () => {
+    w.mv.deckForCode = () => {
       at.push(w.clock());
-      return at.length <= 3 ? Promise.reject(new MvRateLimit(null)) : Promise.resolve("uuid-x");
+      return at.length <= 3
+        ? Promise.reject(new MvRateLimit(null))
+        : Promise.resolve({ id: "uuid-x", name: null });
     };
     const q = w.make();
     await q.scan(codeN(1), add);
@@ -722,6 +724,30 @@ describe("Kfc.saveCopy", () => {
     expect(sent).toHaveLength(50);
     expect(sent[0]?.at).toBe(30);
     expect((put?.body as { dirty?: boolean }).dirty).toBeUndefined();
+  });
+
+  it("does not send the deck name to keyforge.cards", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+        json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+      }))
+      .on("PUT", /\/api\/amasser\/copies\/abc$/, () => ({ status: 204 }));
+    await new Kfc(net.fetch, Date.now, 1).saveCopy("r", {
+      copyId: "abc",
+      hash: "abc",
+      deckId: "d",
+      slot: "B1",
+      status: "owned",
+      clone: false,
+      name: "A Deck Name",
+      history: [],
+      dirty: true,
+    });
+    const put = net.calls.find((c) => c.method === "PUT");
+    expect(JSON.stringify(put?.body)).not.toContain("A Deck Name");
+    expect(put?.body).not.toHaveProperty("name");
   });
 });
 
@@ -1405,8 +1431,8 @@ describe("placing and the sync", () => {
     let release = () => {};
     w.takenGate.p = null;
     const gate = new Promise<void>((r) => (release = r));
-    const real = w.mv.deckIdForCode.bind(w.mv);
-    w.mv.deckIdForCode = async (code) => {
+    const real = w.mv.deckForCode.bind(w.mv);
+    w.mv.deckForCode = async (code) => {
       await gate;
       return real(code);
     };
@@ -1599,8 +1625,8 @@ describe("quick scans, reset and a new account", () => {
     const clone = q.allCopies().find((x) => x.copyId === c.copyId) as Copy;
     let release = () => {};
     const gate = new Promise<void>((r) => (release = r));
-    const real = w.mv.deckIdForCode.bind(w.mv);
-    w.mv.deckIdForCode = async (code) => {
+    const real = w.mv.deckForCode.bind(w.mv);
+    w.mv.deckForCode = async (code) => {
       await gate;
       return real(code);
     };
@@ -1664,5 +1690,75 @@ describe("a layout made by the editor (JSON, version 2)", () => {
     const msg = q.queue().find((i) => i.id === item.id)?.message ?? "";
     expect(msg).toContain("Fix the box layout: group 1:");
     expect(msg.length).toBeLessThanOrEqual(200);
+  });
+});
+
+describe("the deck name on an item (T-80)", () => {
+  const named = (c: string): RegisterResult => ({
+    kind: "owned",
+    deckId: uuidOf(c),
+    name: `Name of ${c.slice(0, 6)}`,
+  });
+
+  it("takes the name of the register response and keeps it after a reload", async () => {
+    const w = world((c) => named(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const item = q.queue()[0];
+    expect(item?.status).toBe("owned");
+    expect(item?.name).toBe(`Name of ${codeN(1).slice(0, 6)}`);
+    expect(item?.slot).not.toBeNull();
+    const again = w.make();
+    expect(again.queue()).toEqual([]);
+    await again.load();
+    expect(again.queue()[0]?.name).toBe(item?.name);
+    expect(again.allCopies()[0]?.name).toBe(item?.name);
+  });
+
+  it("takes the name of the codes route after a 409, with one MV call for it", async () => {
+    const w = world(() => owned409);
+    const q = w.make();
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("owned");
+    expect(q.queue()[0]?.name).toBe(`Deck ${uuidOf(codeN(2))}`);
+  });
+
+  it("is null when nothing gives a name, and for a deck that is not mine", async () => {
+    const w = world(() => owned409);
+    w.known.set(await codeHash(codeN(3)), "uuid-known");
+    const q = w.make();
+    await q.scan(codeN(3), add);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", name: null });
+    const c = world(() => ({ kind: "claimed" }));
+    const qc = c.make();
+    await qc.scan(codeN(4), add);
+    await qc.idle();
+    expect(qc.queue()[0]).toMatchObject({ status: "claimed", name: null });
+  });
+
+  it("never holds the code", async () => {
+    const w = world((c) => named(c));
+    const q = w.make();
+    await q.scan(codeN(5), add);
+    await q.idle();
+    await q.sync();
+    expect(JSON.stringify(q.queue())).not.toContain(codeN(5));
+  });
+
+  it("is null in a queue that an older build stored", async () => {
+    const w = world((c) => named(c));
+    const q = w.make();
+    await q.scan(codeN(6), add);
+    await q.idle();
+    const stored = w.kv.data["scan.queue"] as { item: Record<string, unknown> }[];
+    for (const e of stored) {
+      delete e.item["name"];
+    }
+    const again = w.make();
+    await again.load();
+    expect(again.queue()[0]?.name).toBeNull();
   });
 });

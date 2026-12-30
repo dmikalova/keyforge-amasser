@@ -23,10 +23,33 @@ export interface Transfer {
  * code or the text of an error: a code goes only to MV (ADR 0001).
  */
 export type RegisterResult =
-  | { kind: "owned"; deckId: string | null } // 201 has the UUID, a 409 does not
+  | { kind: "owned"; deckId: string | null; name?: string | null } // 201 has the UUID and the name, a 409 has neither
   | { kind: "claimed" }
   | { kind: "invalid"; status: number } // 400, 404
   | { kind: "error"; status: number | null; retryAfterMs: number | null }; // 429, 5xx, network
+
+/** The most characters of a deck name that Amasser keeps. */
+export const maxDeckName = 120;
+
+/**
+ * DeckName cleans the name of a deck from MV: a string without control
+ * characters, at most maxDeckName characters, or null. The name is public
+ * deck data. The code never goes in it.
+ */
+export const deckName = (v: unknown): string | null => {
+  if (typeof v !== "string") {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  const t = v.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  return t === "" ? null : t.slice(0, maxDeckName);
+};
+
+/** The deck of a code on MV: its UUID and its name. */
+export interface DeckRef {
+  id: string;
+  name: string | null;
+}
 
 /** MvRateLimit is a 429 of MV on a route that has no result type. It holds no code. */
 export class MvRateLimit extends Error {
@@ -130,7 +153,7 @@ export class Mv {
     if (r.status === 201) {
       const deck = obj(obj(await r.json().catch(() => null))["data"]);
       const id = str(deck["id"]);
-      return { kind: "owned", deckId: id === "" ? null : id };
+      return { kind: "owned", deckId: id === "" ? null : id, name: deckName(deck["name"]) };
     }
     if (r.status === 409) {
       // The status comes from the detail text (ADR 0001). An unknown text is
@@ -157,6 +180,11 @@ export class Mv {
    * code.
    */
   async deckIdForCode(code: string, signal?: AbortSignal): Promise<string | null> {
+    return (await this.deckForCode(code, signal))?.id ?? null;
+  }
+
+  /** DeckForCode is deckIdForCode with the name of the deck. */
+  async deckForCode(code: string, signal?: AbortSignal): Promise<DeckRef | null> {
     let r: Response;
     try {
       r = await this.f(
@@ -180,8 +208,9 @@ export class Mv {
     if (!r.ok) {
       throw new Error(`MV deck code lookup failed: HTTP ${r.status}`);
     }
-    const id = str(obj(obj(await r.json().catch(() => null))["data"])["id"]);
-    return id === "" ? null : id;
+    const data = obj(obj(await r.json().catch(() => null))["data"]);
+    const id = str(data["id"]);
+    return id === "" ? null : { id, name: deckName(data["name"]) };
   }
 
   /** Transfers returns a page of the deck transfers of the user, newest first. */

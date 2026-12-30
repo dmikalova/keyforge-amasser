@@ -9,7 +9,7 @@
  * deck is registered. kf.c gets the hash of a code, never the code.
  */
 import { AuthError } from "../http.ts";
-import { MvRateLimit, type RegisterResult } from "../sites/mv.ts";
+import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import { codeHash, parseScan } from "./code.ts";
 import { type Box, nextSlot, parseLayout, type Pick, splitSlot, type Taken } from "./layout.ts";
@@ -39,6 +39,8 @@ export interface ScanItem {
   status: ItemStatus;
   slot: string | null;
   deckId: string | null;
+  /** The name of the deck on MV (public deck data, at most 120 characters), or null while it is not known. */
+  name: string | null;
   message: string;
 }
 
@@ -77,6 +79,8 @@ export interface Copy {
   slot: string | null;
   status: string;
   clone: boolean;
+  /** The name of the deck from MV. It stays on this device: kf.c does not get it. */
+  name?: string | null;
   history: HistoryRow[];
   /** True while kf.c has not got the last change. */
   dirty: boolean;
@@ -92,7 +96,7 @@ export interface Copy {
 /** The part of the MV client that the queue uses. */
 export interface MvScan {
   register(token: string, code: string): Promise<RegisterResult>;
-  deckIdForCode(code: string): Promise<string | null>;
+  deckForCode(code: string): Promise<DeckRef | null>;
 }
 
 /** The part of the kf.c client that the queue uses. None of it gets a code. */
@@ -219,6 +223,8 @@ export class ScanQueue {
       const q = got[key.queue];
       this.entries = Array.isArray(q) ? (q as Entry[]) : [];
       for (const e of this.entries) {
+        // A queue stored by an older build has no name.
+        e.item.name = deckName(e.item.name);
         if (e.item.status === "working") {
           e.item.status = "queued";
         }
@@ -311,7 +317,7 @@ export class ScanQueue {
   }
 
   queue(): ScanItem[] {
-    return this.entries.map((e) => ({ ...e.item }));
+    return this.entries.map((e) => ({ ...e.item, name: deckName(e.item.name) }));
   }
 
   /**
@@ -429,6 +435,7 @@ export class ScanQueue {
       status: "queued",
       slot: null,
       deckId: null,
+      name: null,
       message: "",
     };
     const entry: Entry = {
@@ -538,6 +545,7 @@ export class ScanQueue {
     if (e.item.deckId === null && copy.deckId !== null) {
       e.item.deckId = copy.deckId;
     }
+    e.item.name = deckName(copy.name) ?? e.item.name;
     if (copy.slot !== null && (e.opts.mode === "add" || !e.opts.fileAway)) {
       e.item.slot = copy.slot;
       e.item.message = `Already filed at ${copy.slot}`;
@@ -754,6 +762,7 @@ export class ScanQueue {
     to: { code: string } | { deckId: string },
   ): Promise<void> {
     let deckId: string | null;
+    let name: string | null = null;
     if ("deckId" in to) {
       deckId = to.deckId;
     } else {
@@ -764,17 +773,21 @@ export class ScanQueue {
       const h = await codeHash(p.code);
       deckId = this.copies.get(h)?.deckId ?? (await this.d.kfc.lookup(h));
       if (deckId === null) {
-        deckId = await this.mvCall(() => this.d.mv.deckIdForCode(p.code));
+        const ref = await this.mvCall(() => this.d.mv.deckForCode(p.code));
+        deckId = ref?.id ?? null;
+        name = ref?.name ?? null;
       }
     }
     if (deckId === null) {
       throw new Error("The original deck is not known");
     }
     copy.deckId = deckId;
+    copy.name = name ?? copy.name ?? null;
     copy.history.push({ at: this.d.now(), slot: copy.slot, status: copy.status });
     for (const e of this.entries) {
       if (e.copyId === copyId) {
         e.item.deckId = deckId;
+        e.item.name = copy.name;
       }
     }
     copy.dirty = true;
@@ -950,7 +963,7 @@ export class ScanQueue {
       const known = this.byHash(h);
       if (known?.status === "owned" && known.deckId !== null) {
         // The deck is known and owned: no MV call.
-        await this.finish(e, "owned", known.deckId);
+        await this.finish(e, "owned", known.deckId, "", known.name ?? null);
         return true;
       }
       const token = await this.d.token();
@@ -974,7 +987,7 @@ export class ScanQueue {
           await this.finish(e, "error", null, "Master Vault failed. Retry later");
         } else if (r.deckId !== null) {
           this.fast();
-          await this.finish(e, "owned", r.deckId);
+          await this.finish(e, "owned", r.deckId, "", deckName(r.name));
         } else {
           // A 409 has no UUID: remember that MV took the code, and look the deck up.
           e.registered = true;
@@ -985,13 +998,19 @@ export class ScanQueue {
         }
       }
       // kf.c may know the UUID of the hash, or the codes route tells.
-      const deckId =
-        (await this.d.kfc.lookup(h)) ?? (await this.mvCall(() => this.d.mv.deckIdForCode(code)));
+      // The codes route also gives the name. A deck that kf.c knows costs no MV call: no name then.
+      let deckId = await this.d.kfc.lookup(h);
+      let name: string | null = null;
+      if (deckId === null) {
+        const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
+        deckId = ref?.id ?? null;
+        name = ref?.name ?? null;
+      }
       this.fast();
       if (deckId === null) {
         await this.finish(e, "error", null, "Registered, but the deck is not known. Retry");
       } else {
-        await this.finish(e, "owned", deckId);
+        await this.finish(e, "owned", deckId, "", name);
       }
       return true;
     } catch (err) {
@@ -1034,6 +1053,7 @@ export class ScanQueue {
     status: ItemStatus,
     deckId: string | null,
     message = "",
+    name: string | null = null,
   ): Promise<void> {
     if (status === "owned" && deckId !== null) {
       await this.d.kfc.mine([deckId]);
@@ -1044,6 +1064,7 @@ export class ScanQueue {
         copy.status = status;
       }
       copy.deckId = deckId ?? copy.deckId;
+      copy.name = name ?? copy.name ?? null;
       copy = await this.reconcile(e, copy);
       // kf.c has every copy with a slot: it gets a change of status or deck too.
       if (copy.slot !== null) {
@@ -1054,6 +1075,7 @@ export class ScanQueue {
     e.item.status = status;
     // A clone has no deck from its own scan: keep the deck that its copy already has.
     e.item.deckId = deckId ?? this.copies.get(e.copyId)?.deckId ?? e.item.deckId;
+    e.item.name = name ?? deckName(this.copies.get(e.copyId)?.name) ?? e.item.name;
     if (message !== "") {
       e.item.message = message;
     }
