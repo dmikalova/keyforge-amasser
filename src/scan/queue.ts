@@ -744,7 +744,8 @@ export class ScanQueue {
       }
     }
     e.item.status = status;
-    e.item.deckId = deckId;
+    // A clone has no deck from its own scan: keep the deck that its copy already has.
+    e.item.deckId = deckId ?? this.copies.get(e.copyId)?.deckId ?? e.item.deckId;
     if (message !== "") {
       e.item.message = message;
     }

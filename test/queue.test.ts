@@ -717,3 +717,19 @@ describe("clone and blank layout review fixes", () => {
     expect(q.queue()[0]?.message).toBe("");
   });
 });
+
+describe("linked clone row", () => {
+  it("keeps the deck of a linked clone after the queue has processed it", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    const c = await q.scan(`C-${codeN(9)}`, add);
+    await q.idle();
+    await q.linkClone(c.copyId, { code: codeN(1) });
+    // Scan the linked clone again and let the queue process it.
+    await q.scan(`C-${codeN(9)}`, add);
+    await q.idle();
+    const rows = q.queue().filter((i) => i.clone);
+    expect(rows.at(-1)?.deckId).toBe(uuidOf(codeN(1)));
+  });
+});
