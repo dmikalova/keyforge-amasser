@@ -107,7 +107,16 @@ export type Request =
   | { type: "AUTH_DOK"; token: string }
   | { type: "AUTH_TCO"; token: string }
   | { type: "ALLOW_SITE"; site: "mv" | "dok" | "tco" }
-  | { type: "ACCESS_CHANGED" };
+  | { type: "ACCESS_CHANGED" }
+  | { type: "SCAN"; text: string; opts: unknown }
+  | { type: "SCAN_QUEUE" }
+  | { type: "SCAN_RETRY"; id: string }
+  | { type: "SCAN_RETRY_ALL" }
+  | { type: "SCAN_DISMISS"; id: string }
+  | { type: "SCAN_STATUS" }
+  | { type: "SCAN_SETTINGS"; settings?: unknown }
+  | { type: "CLONE_LINK"; copyId: string; to: unknown }
+  | { type: "CLONES_UNLINKED" };
 
 export type SyncReason = "button" | "alarm" | "scan" | "mv-page" | "settings" | "signin";
 

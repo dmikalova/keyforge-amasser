@@ -1,0 +1,29 @@
+/**
+ * The engine contract (ADR 0003). The scan page and the sync page call one
+ * `ScanEngine`. On desktop the extension runs it and the page reaches it by
+ * the bridge messages (`src/content-amasser.ts`). A page never gets a token
+ * or a deck code back: an answer holds the status, the hash prefix, the slot
+ * and the deck ID only.
+ */
+import type { Copy, QueueStatus, ScanItem, ScanOpts, ScanSettings } from "../scan/queue.ts";
+
+export type { QueueStatus, ScanItem, ScanOpts, ScanSettings };
+
+/** A clone that is not linked to a deck yet: the sync page lists these. */
+export type UnlinkedClone = Pick<Copy, "copyId" | "slot" | "status">;
+
+export interface ScanEngine {
+  scan(text: string, opts: ScanOpts): Promise<ScanItem>;
+  queue(): Promise<ScanItem[]>;
+  retry(id: string): Promise<void>;
+  retryAll(): Promise<void>;
+  dismiss(id: string): Promise<void>;
+  /** The queue length, the time left, and the banner text. */
+  status(): Promise<QueueStatus>;
+  linkClone(copyId: string, to: { code: string } | { deckId: string }): Promise<void>;
+  unlinkedClones(): Promise<UnlinkedClone[]>;
+  /** The layout and the fill option. A call without an argument reads them. */
+  scanSettings(next?: ScanSettings): Promise<ScanSettings>;
+  /** OnChange calls cb when the queue changes. It returns the function that stops it. */
+  onChange(cb: (s: QueueStatus) => void): () => void;
+}

@@ -519,3 +519,65 @@ describe("ScanQueue review fixes", () => {
     expect(q.queue().length).toBeLessThan(2);
   });
 });
+
+describe("desktop engine", () => {
+  const make = async () => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    const w = world((c) => created(c));
+    let stored: ScanSettings = { layout, fillGaps: false };
+    const e = desktopEngine(w.make(), {
+      get: () => Promise.resolve(stored),
+      set: (s) => {
+        stored = s;
+        return Promise.resolve();
+      },
+    });
+    return { e, w };
+  };
+
+  it("scans, answers without a code or a token, and lists unlinked clones", async () => {
+    const { e, w } = await make();
+    const item = await e.scan(codeN(1), add);
+    await e.scan(`C-${codeN(2)}`, add);
+    await new Promise((r) => setTimeout(r, 10));
+    const answers = JSON.stringify([
+      item,
+      await e.queue(),
+      await e.status(),
+      await e.unlinkedClones(),
+    ]);
+    expect(answers).not.toContain(codeN(1));
+    expect(answers).not.toContain(codeN(2));
+    expect(answers).not.toContain("tok");
+    expect((await e.unlinkedClones()).length).toBe(1);
+    expect(w.mvCalls.length).toBeGreaterThan(0);
+  });
+
+  it("checks what the page sends", async () => {
+    const { e } = await make();
+    await expect(e.scan(codeN(1), { mode: "bad" } as never)).rejects.toThrow("bad request");
+    await expect(e.scan("x".repeat(5000), add)).rejects.toThrow("bad request");
+    await expect(e.retry(5 as never)).rejects.toThrow("bad request");
+    await expect(e.scanSettings({ layout: 5 } as never)).rejects.toThrow("bad request");
+    await expect(e.linkClone("a", null as never)).rejects.toThrow("bad request");
+  });
+
+  it("reads and writes the scan settings", async () => {
+    const { e } = await make();
+    expect(await e.scanSettings()).toEqual({ layout, fillGaps: false });
+    expect(await e.scanSettings({ layout: "A1 10", fillGaps: true })).toEqual({
+      layout: "A1 10",
+      fillGaps: true,
+    });
+  });
+
+  it("tells the page when the queue changes", async () => {
+    const { e } = await make();
+    const seen: number[] = [];
+    const off = e.onChange((s) => seen.push(s.left));
+    await e.scan(codeN(1), add);
+    await new Promise((r) => setTimeout(r, 10));
+    off();
+    expect(seen.length).toBeGreaterThan(0);
+  });
+});

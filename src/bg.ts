@@ -1,6 +1,8 @@
 import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
-import { type Fetch, sleep } from "./http.ts";
+import { desktopEngine } from "./engine/scan.ts";
+import { AuthError, type Fetch, sleep } from "./http.ts";
+import { type ScanOpts, ScanQueue, type ScanSettings } from "./scan/queue.ts";
 import { codePart, type LogFields, route, siteOf } from "./log.ts";
 import { buildReport, type ErrorReport } from "./report.ts";
 import { dokBase } from "./sites/dok.ts";
@@ -111,19 +113,21 @@ const kfc = new Kfc(f);
 const dok = new Dok(f);
 const tco = new Tco(f);
 
+const engineMvToken = async (): Promise<string | null> => {
+  try {
+    return (await chrome.cookies.get({ url: mvBase, name: "auth" }))?.value ?? null;
+  } catch {
+    return null;
+  }
+};
+
 const engine = new Engine({
   store,
   mv: new Mv(f),
   dok,
   tco,
   kfc,
-  mvToken: async () => {
-    try {
-      return (await chrome.cookies.get({ url: mvBase, name: "auth" }))?.value ?? null;
-    } catch {
-      return null;
-    }
-  },
+  mvToken: () => engineMvToken(),
   access: hasAccess,
   now: Date.now,
   sleep,
@@ -135,6 +139,52 @@ const engine = new Engine({
   },
 });
 runOf = () => engine.currentRun();
+
+// The scan queue (ADR 0001). It runs in the service worker, so that it goes on
+// when the scan page is closed. The page drives it by the bridge messages.
+const scanSettings = async (): Promise<ScanSettings> =>
+  (await store.meta<ScanSettings>("scanSettings")) ?? { layout: "", fillGaps: false };
+
+const kfcToken = async (): Promise<string> => {
+  const a = (await store.accounts("kfc")).find((x) => !x.signedOut);
+  if (a === undefined) {
+    throw new AuthError(401, `${amasserBase}/`, null);
+  }
+  return a.token;
+};
+
+const scanQueue = new ScanQueue({
+  kv: chrome.storage.local as unknown as KV,
+  mv: new Mv(f),
+  kfc: {
+    lookup: async (h) => kfc.deckOfHash(await kfcToken(), h),
+    rememberHash: async (h, id) => kfc.rememberHash(await kfcToken(), h, id),
+    mine: async (ids) => kfc.mine(await kfcToken(), ids),
+    copies: async () => kfc.copies(await kfcToken()),
+    saveCopy: async (c) => kfc.saveCopy(await kfcToken(), c),
+    deleteCopy: async (id) => kfc.deleteCopy(await kfcToken(), id),
+  },
+  // Without site access for Master Vault, the queue waits and says so.
+  token: async () => ((await hasAccess("mv")) ? engineMvToken() : null),
+  settings: scanSettings,
+  now: Date.now,
+  sleep,
+});
+const scanEngine = desktopEngine(scanQueue, {
+  get: scanSettings,
+  set: (s) => store.setMeta("scanSettings", s),
+});
+// The pages of amasser.keyforge.cards get each change of the queue.
+scanEngine.onChange((status) => {
+  void chrome.tabs.query({ url: `${amasserBase}/*` }).then((tabs) => {
+    for (const t of tabs) {
+      if (t.id !== undefined) {
+        chrome.tabs.sendMessage(t.id, { type: "SCAN_CHANGED", status }).catch(() => {});
+      }
+    }
+  });
+});
+void scanQueue.load();
 
 const firefox = chrome.runtime.getURL("").startsWith("moz-extension:");
 
@@ -475,6 +525,28 @@ const handle = async (r: Request): Promise<unknown> => {
     case "ACCESS_CHANGED":
       await syncScripts();
       return { ok: true };
+    case "SCAN":
+      return scanEngine.scan(r.text, r.opts as ScanOpts);
+    case "SCAN_QUEUE":
+      return scanEngine.queue();
+    case "SCAN_RETRY":
+      await scanEngine.retry(r.id);
+      return { ok: true };
+    case "SCAN_RETRY_ALL":
+      await scanEngine.retryAll();
+      return { ok: true };
+    case "SCAN_DISMISS":
+      await scanEngine.dismiss(r.id);
+      return { ok: true };
+    case "SCAN_STATUS":
+      return scanEngine.status();
+    case "SCAN_SETTINGS":
+      return scanEngine.scanSettings(r.settings as ScanSettings | undefined);
+    case "CLONE_LINK":
+      await scanEngine.linkClone(r.copyId, r.to as { code: string });
+      return { ok: true };
+    case "CLONES_UNLINKED":
+      return scanEngine.unlinkedClones();
   }
 };
 

@@ -85,6 +85,17 @@ window.addEventListener("message", (e: MessageEvent<unknown>) => {
   );
 });
 
+// The queue pushes each change to the page.
+chrome.runtime.onMessage.addListener((m: unknown, sender) => {
+  const o = m as { type?: unknown; status?: unknown } | null;
+  if (sender.id === chrome.runtime.id && o?.type === "SCAN_CHANGED") {
+    window.postMessage(
+      { source: "amasser-ext", type: "SCAN_CHANGED", status: o.status },
+      location.origin,
+    );
+  }
+});
+
 window.postMessage(
   { source: "amasser-ext", type: "HELLO", version, capabilities },
   location.origin,
