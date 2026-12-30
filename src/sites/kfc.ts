@@ -169,9 +169,10 @@ export class Kfc {
   }
 
   /**
-   * DeckOfHash asks the deck database for the deck of a code hash, so that a
-   * scan of a known deck needs no MV call. It returns null for an unknown
-   * hash. The route answers only the extension token, never a page.
+   * DeckOfHash asks for the deck of a code hash among the copies of this user,
+   * so that a scan of a known deck needs no MV call. It returns null for an
+   * unknown hash. The route answers only the extension token, never a page,
+   * and never the copy of another user.
    */
   async deckOfHash(refresh: string, hash: string, signal?: AbortSignal): Promise<string | null> {
     try {
@@ -183,16 +184,6 @@ export class Kfc {
       }
       throw e;
     }
-  }
-
-  /** RememberHash stores the hash of a code on its deck. It sends no code. */
-  async rememberHash(
-    refresh: string,
-    hash: string,
-    deckId: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    await this.api(refresh, "PUT", `/api/amasser/hashes/${hash}`, signal, { deckId });
   }
 
   /** Copies returns the copies of the user, with their slots and history. */

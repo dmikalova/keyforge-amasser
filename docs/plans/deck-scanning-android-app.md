@@ -38,18 +38,20 @@ Status: approved by the user for phase 1, tasks 1 and 2 first (2026-12-30).
   the scan shows that slot and changes nothing. A clone code (`C-`) asks the
   user to link it to the original deck, and then the deck shows two
   locations: the original and the clone.
-- **The code hash is in the deck database (decided 2026-12-30).** It is
-  deck data, not personal data, so that Amasser can ask "was this deck
-  scanned, and do we know it" without an MV call (MV is rate limited). This
-  changes ADR 0001 (the PR of task 3 updates it). Two routes, which answer
-  only an extension token (Bearer) and never a cookie or a page:
-  `GET /api/amasser/hashes/{hash}` returns `{deckId}` or 404, and
-  `PUT /api/amasser/hashes/{hash}` with `{deckId}`. The slot and the status
-  stay private to the owner: `GET /api/amasser/copies` and
-  `PUT` and `DELETE /api/amasser/copies/{copyId}` (task 3; a delete joins two
-  copies of one deck). A known owned copy of the
-  user skips MV; a 409 asks the hash route for the UUID before it uses the
-  MV codes route.
+- **The code hash stays private (decided 2026-12-30, as ADR 0001).** A shared
+  hash-to-deck table cannot be checked on the server: the server has the hash
+  and not the code, so one account could point a hash at a wrong deck and
+  another user's scan would mark that deck. The Archivist avoids this by
+  verifying each asserted MV ID against MV on the server; we cannot. So the
+  hash is part of the private copy of the owner (ADR 0002).
+  `GET /api/amasser/hashes/{hash}` answers `{deckId}` or 404 from the
+  caller's own copies only. The copies routes are `GET /api/amasser/copies`
+  and `PUT` and `DELETE /api/amasser/copies/{copyId}` (task 3; a delete
+  joins two copies of one deck). A known owned copy skips MV. The UUID of a
+  409 comes from the hash route, else from the MV codes route
+  `GET /api/decks/codes/{CODE}/`, which the Archivist calls with no token
+  and no sign-in, so the call does not tie a deck to an account. (To be
+  confirmed in the real scan of task 10.)
 - **The scan options are not in `Settings` yet.** The queue reads them from
   a `settings()` dependency. They join the synced settings in task 7, when
   kf.c accepts the new fields.

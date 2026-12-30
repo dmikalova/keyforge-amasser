@@ -81,14 +81,13 @@ export interface Copy {
 /** The part of the MV client that the queue uses. */
 export interface MvScan {
   register(token: string, code: string): Promise<RegisterResult>;
-  deckIdForCode(token: string, code: string): Promise<string | null>;
+  deckIdForCode(code: string): Promise<string | null>;
 }
 
 /** The part of the kf.c client that the queue uses. None of it gets a code. */
 export interface KfcScan {
-  /** The deck database: the deck ID of a hash that Amasser knows, or null. */
+  /** The deck ID of a hash in the copies of this user, or null. */
   lookup(hash: string): Promise<string | null>;
-  rememberHash(hash: string, deckId: string): Promise<void>;
   mine(ids: string[]): Promise<void>;
   copies(): Promise<Copy[]>;
   saveCopy(c: Copy): Promise<void>;
@@ -501,9 +500,7 @@ export class ScanQueue {
       const h = await codeHash(p.code);
       deckId = this.copies.get(h)?.deckId ?? (await this.d.kfc.lookup(h));
       if (deckId === null) {
-        const token = await this.d.token();
-        deckId =
-          token === null ? null : await this.mvCall(() => this.d.mv.deckIdForCode(token, p.code));
+        deckId = await this.mvCall(() => this.d.mv.deckIdForCode(p.code));
       }
     }
     if (deckId === null) {
@@ -613,19 +610,19 @@ export class ScanQueue {
     try {
       if (e.code === null) {
         // A deck URL: file only.
-        await this.finish(e, "filed", e.deckId, null);
+        await this.finish(e, "filed", e.deckId);
         return true;
       }
       const code = e.code;
       const h = await codeHash(code);
       if (e.clone) {
-        await this.finish(e, "clone", null, h);
+        await this.finish(e, "clone", null);
         return true;
       }
       const known = this.byHash(h);
       if (known?.status === "owned" && known.deckId !== null) {
         // The deck is known and owned: no MV call.
-        await this.finish(e, "owned", known.deckId, h);
+        await this.finish(e, "owned", known.deckId);
         return true;
       }
       const token = await this.d.token();
@@ -641,15 +638,15 @@ export class ScanQueue {
         }
         if (r.kind === "claimed") {
           this.fast();
-          await this.finish(e, "claimed", null, h, "Claimed by another user");
+          await this.finish(e, "claimed", null, "Claimed by another user");
         } else if (r.kind === "invalid") {
           this.fast();
-          await this.finish(e, "invalid", null, h, "Master Vault does not know this code");
+          await this.finish(e, "invalid", null, "Master Vault does not know this code");
         } else if (r.kind === "error") {
-          await this.finish(e, "error", null, h, "Master Vault failed. Retry later");
+          await this.finish(e, "error", null, "Master Vault failed. Retry later");
         } else if (r.deckId !== null) {
           this.fast();
-          await this.finish(e, "owned", r.deckId, h);
+          await this.finish(e, "owned", r.deckId);
         } else {
           // A 409 has no UUID: remember that MV took the code, and look the deck up.
           e.registered = true;
@@ -661,13 +658,12 @@ export class ScanQueue {
       }
       // kf.c may know the UUID of the hash, or the codes route tells.
       const deckId =
-        (await this.d.kfc.lookup(h)) ??
-        (await this.mvCall(() => this.d.mv.deckIdForCode(token, code)));
+        (await this.d.kfc.lookup(h)) ?? (await this.mvCall(() => this.d.mv.deckIdForCode(code)));
       this.fast();
       if (deckId === null) {
-        await this.finish(e, "error", null, h, "Registered, but the deck is not known. Retry");
+        await this.finish(e, "error", null, "Registered, but the deck is not known. Retry");
       } else {
-        await this.finish(e, "owned", deckId, h);
+        await this.finish(e, "owned", deckId);
       }
       return true;
     } catch (err) {
@@ -709,14 +705,10 @@ export class ScanQueue {
     e: Entry,
     status: ItemStatus,
     deckId: string | null,
-    hash: string | null,
     message = "",
   ): Promise<void> {
     if (status === "owned" && deckId !== null) {
       await this.d.kfc.mine([deckId]);
-    }
-    if (deckId !== null && hash !== null && !e.clone) {
-      await this.d.kfc.rememberHash(hash, deckId);
     }
     let copy = this.copies.get(e.copyId);
     if (copy !== undefined) {

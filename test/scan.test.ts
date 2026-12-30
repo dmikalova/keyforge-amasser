@@ -108,9 +108,9 @@ describe("Mv.register", () => {
 describe("Mv.deckIdForCode", () => {
   it("returns the UUID, or null for a 404", async () => {
     const a = mvWith(() => json(200, { data: { id: "uuid-2" } }));
-    expect(await a.mv.deckIdForCode("t", code)).toBe("uuid-2");
+    expect(await a.mv.deckIdForCode(code)).toBe("uuid-2");
     expect(a.seen[0]?.url).toBe(`https://www.keyforgegame.com/api/decks/codes/${code}/`);
-    expect(await mvWith(() => json(404, {})).mv.deckIdForCode("t", code)).toBeNull();
+    expect(await mvWith(() => json(404, {})).mv.deckIdForCode(code)).toBeNull();
   });
 
   it("never holds the code in an error", async () => {
@@ -120,7 +120,7 @@ describe("Mv.deckIdForCode", () => {
       () => Promise.reject(new TypeError(`failed https://x/${code}/`)),
     ]) {
       const err = await mvWith(answer)
-        .mv.deckIdForCode("t", code)
+        .mv.deckIdForCode(code)
         .catch((e: unknown) => e);
       expect(err).toBeInstanceOf(Error);
       expect(String((err as Error).message)).not.toContain(code);

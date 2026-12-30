@@ -35,7 +35,7 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       const a = answers(code, ++n);
       return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
     },
-    deckIdForCode: (_t, code) => {
+    deckIdForCode: (code) => {
       mvCalls.push({ at: t, kind: "codes", code });
       return Promise.resolve(uuidOf(code));
     },
@@ -48,10 +48,6 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
     };
   const kfc: KfcScan = {
     lookup: spy((h: string) => Promise.resolve(known.get(h) ?? null)),
-    rememberHash: spy((h: string, id: string) => {
-      known.set(h, id);
-      return Promise.resolve();
-    }),
     mine: spy((ids: string[]) => {
       mined.push(...ids);
       return Promise.resolve();
@@ -278,15 +274,12 @@ describe("Kfc scan routes", () => {
         json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
       }))
       .on("GET", /\/api\/amasser\/hashes\/abc$/, () => ({ json: { deckId: "d1" } }))
-      .on("GET", /\/api\/amasser\/hashes\/none$/, () => ({ status: 404, json: { error: "nf" } }))
-      .on("PUT", /\/api\/amasser\/hashes\/abc$/, () => ({ status: 204 }));
+      .on("GET", /\/api\/amasser\/hashes\/none$/, () => ({ status: 404, json: { error: "nf" } }));
     const k = new Kfc(net.fetch, Date.now, 1);
     expect(await k.deckOfHash("r", "abc")).toBe("d1");
     expect(await k.deckOfHash("r", "none")).toBeNull();
-    await k.rememberHash("r", "abc", "d1");
-    const put = net.calls.find((c) => c.method === "PUT");
-    expect(put?.body).toEqual({ deckId: "d1" });
-    expect(put?.auth).toBe("Bearer jwt");
+    const get = net.calls.find((c) => c.url.endsWith("/hashes/abc"));
+    expect(get?.auth).toBe("Bearer jwt");
   });
 });
 

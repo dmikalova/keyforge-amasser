@@ -156,21 +156,20 @@ export class Mv {
    * Other failures throw an error without the URL, because the URL holds the
    * code.
    */
-  async deckIdForCode(token: string, code: string, signal?: AbortSignal): Promise<string | null> {
+  async deckIdForCode(code: string, signal?: AbortSignal): Promise<string | null> {
     let r: Response;
     try {
       r = await this.f(
         `${mvBase}/api/decks/codes/${encodeURIComponent(code)}/`,
-        this.init(token, signal),
+        // No token and no cookies: the route is public, like the Archivist calls it,
+        // so the call is not tied to an account.
+        { credentials: "omit", headers: { accept: "application/json" }, signal: signal ?? null },
       );
     } catch (err) {
       if (signal?.aborted) {
         throw err;
       }
       throw new Error("MV deck code lookup failed");
-    }
-    if (r.status === 401 || r.status === 403) {
-      throw new AuthError(r.status, `${mvBase}/api/decks/codes/`, null);
     }
     if (r.status === 404) {
       return null;

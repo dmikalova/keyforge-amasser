@@ -168,7 +168,6 @@ const scanQueue = new ScanQueue({
   mv: new Mv(f),
   kfc: {
     lookup: async (h) => kfc.deckOfHash(await kfcToken(), h),
-    rememberHash: async (h, id) => kfc.rememberHash(await kfcToken(), h, id),
     mine: async (ids) => kfc.mine(await kfcToken(), ids),
     copies: async () => kfc.copies(await kfcToken()),
     saveCopy: async (c) => kfc.saveCopy(await kfcToken(), c),
