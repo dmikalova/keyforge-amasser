@@ -10,10 +10,12 @@
  * gives it to the service worker. The page never sees the token.
  */
 
+import { capabilities } from "./capabilities.ts";
 import { loginBase } from "./sites/kfc.ts";
 
 const version = chrome.runtime.getManifest().version;
 document.documentElement.dataset["amasser"] = version;
+document.documentElement.dataset["amasserCapabilities"] = capabilities.join(" ");
 
 interface PageMessage {
   source: "amasser-page";
@@ -83,4 +85,7 @@ window.addEventListener("message", (e: MessageEvent<unknown>) => {
   );
 });
 
-window.postMessage({ source: "amasser-ext", type: "HELLO", version }, location.origin);
+window.postMessage(
+  { source: "amasser-ext", type: "HELLO", version, capabilities },
+  location.origin,
+);

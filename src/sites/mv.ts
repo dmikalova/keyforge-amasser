@@ -1,4 +1,4 @@
-import { arr, call, type Fetch, obj, str } from "../http.ts";
+import { arr, AuthError, call, type Fetch, obj, str } from "../http.ts";
 
 export const mvBase = "https://www.keyforgegame.com";
 export const mvPageSize = 25;
@@ -17,6 +17,22 @@ export interface Transfer {
   from: string;
   to: string;
 }
+
+/**
+ * RegisterResult is the answer of the MV register call. It never holds the
+ * code or the text of an error: a code goes only to MV (ADR 0001).
+ */
+export type RegisterResult =
+  | { kind: "owned"; deckId: string | null } // 201 has the UUID, a 409 does not
+  | { kind: "claimed" }
+  | { kind: "invalid"; status: number } // 400, 404
+  | { kind: "error"; status: number | null; retryAfterMs: number | null }; // 429, 5xx, network
+
+const retryAfter = (r: Response): number | null => {
+  const v = r.headers.get("retry-after");
+  const n = v === null || v.trim() === "" ? NaN : Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) : null;
+};
 
 /** Mv calls the Master Vault API with the token of an account. */
 export class Mv {
@@ -68,6 +84,91 @@ export class Mv {
       }
     }
     return { count: typeof r["count"] === "number" ? r["count"] : 0, ids, accolades };
+  }
+
+  /**
+   * Register adds the deck of a code to the collection of the user
+   * (POST /api/decks/v2/). A 401 or 403 throws AuthError. No other failure
+   * throws, and no result or error holds the code.
+   */
+  async register(token: string, code: string, signal?: AbortSignal): Promise<RegisterResult> {
+    const url = `${mvBase}/api/decks/v2/`;
+    let r: Response;
+    try {
+      r = await this.f(url, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          authorization: `Token ${token}`,
+          "x-authorization": `Token ${token}`,
+        },
+        body: JSON.stringify({ code }),
+        signal: signal ?? null,
+      });
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      return { kind: "error", status: null, retryAfterMs: null };
+    }
+    if (r.status === 401 || r.status === 403) {
+      throw new AuthError(r.status, url, null);
+    }
+    if (r.status === 201) {
+      const deck = obj(obj(await r.json().catch(() => null))["data"]);
+      const id = str(deck["id"]);
+      return { kind: "owned", deckId: id === "" ? null : id };
+    }
+    if (r.status === 409) {
+      // The status comes from the detail text (ADR 0001). An unknown text is
+      // an error, so that the queue retries it.
+      const detail = str(obj(await r.json().catch(() => null))["detail"]).toLowerCase();
+      if (detail.includes("already in your collection")) {
+        return { kind: "owned", deckId: null };
+      }
+      if (detail.includes("claimed by another user")) {
+        return { kind: "claimed" };
+      }
+      return { kind: "error", status: 409, retryAfterMs: null };
+    }
+    if (r.status === 400 || r.status === 404) {
+      return { kind: "invalid", status: r.status };
+    }
+    return { kind: "error", status: r.status, retryAfterMs: retryAfter(r) };
+  }
+
+  /**
+   * DeckIdForCode returns the deck UUID of a code
+   * (GET /api/decks/codes/{CODE}/), or null if MV does not know the code.
+   * Other failures throw an error without the URL, because the URL holds the
+   * code.
+   */
+  async deckIdForCode(token: string, code: string, signal?: AbortSignal): Promise<string | null> {
+    let r: Response;
+    try {
+      r = await this.f(
+        `${mvBase}/api/decks/codes/${encodeURIComponent(code)}/`,
+        this.init(token, signal),
+      );
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      throw new Error("MV deck code lookup failed");
+    }
+    if (r.status === 401 || r.status === 403) {
+      throw new AuthError(r.status, `${mvBase}/api/decks/codes/`, null);
+    }
+    if (r.status === 404) {
+      return null;
+    }
+    if (!r.ok) {
+      throw new Error(`MV deck code lookup failed: HTTP ${r.status}`);
+    }
+    const id = str(obj(obj(await r.json().catch(() => null))["data"])["id"]);
+    return id === "" ? null : id;
   }
 
   /** Transfers returns a page of the deck transfers of the user, newest first. */

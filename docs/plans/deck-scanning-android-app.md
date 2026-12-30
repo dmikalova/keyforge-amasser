@@ -1,6 +1,6 @@
 # Plan: deck scanning, locations and the Android app
 
-Status: draft for approval (2026-12-30). Updated after the review of T-24.
+Status: approved by the user for phase 1, tasks 1 and 2 first (2026-12-30).
 
 ## Decisions of 2026-12-30 (they change the plan below)
 
@@ -28,11 +28,22 @@ Status: draft for approval (2026-12-30). Updated after the review of T-24.
 - **Merge policy.** keyforge-amasser tasks merge directly to `main` after
   the checks and a review pass. Other repos follow their own rules. A
   version bump (tasks 10 and 17) waits for the user's go.
-- **The Location data on kf.c is the user's decision** (private to the
-  owner, like notes and tags). It is the "personal data on the server" that
-  AGENTS.md asks about: keyforge.cards also updates its privacy policy
-  (task 3, with T-23 as the style guide). The slot is the data; the code
-  never goes there.
+- **The Location data on kf.c is the user's decision.** A slot is a label for
+  a box, not an address, so it needs no privacy policy update. It is private
+  to the owner, like notes and tags. The code never goes to kf.c.
+- **Location tracking is a switch on each scan.** With it off, a scan only
+  registers the deck. With it on, the engine looks up the code hash in the
+  deck data of kf.c. If the deck is found and has no slot for this user, it
+  adds the next free slot (for example C124). If the deck already has a slot,
+  the scan shows that slot and changes nothing. A clone code (`C-`) asks the
+  user to link it to the original deck, and then the deck shows two
+  locations: the original and the clone.
+- **OPEN, to decide in task 3:** the user wants the code hash in the public
+  deck data, not in the private copy. ADR 0001 keeps the hash in the private
+  copy and answers a hash lookup for one user only. A public hash lets any
+  scan find the deck without MV, but it also lets anyone who holds a code
+  confirm which deck it is. The code cannot be reversed from the hash.
+  Until the user decides, task 3 follows ADR 0001.
 
 Sources: the Notion page "Amasser — deck scanning, locations and the Android
 app" and ADRs 0001 to 0005 in `docs/adr/`. If this plan and an ADR do not
