@@ -1512,7 +1512,7 @@ describe("quick scans, reset and a new account", () => {
     expect(q.queue()[0]?.slot).toBe("B205");
   });
 
-  it("sends nothing of the old login when the copies are forgotten while the layout is read", async () => {
+  it("places the scan again on the new copies when they are forgotten while the layout is read", async () => {
     const w = world((c) => created(c));
     let release = () => {};
     w.settingsHold.skip = 1;
@@ -1523,9 +1523,71 @@ describe("quick scans, reset and a new account", () => {
     await q.forgetCopies();
     w.settingsHold.p = null;
     release();
-    await pending;
+    const item = await pending;
     await q.idle();
+    // The copy of the old login is not sent; the scan is placed on the new copies.
+    expect(q.allCopies()).toHaveLength(1);
+    expect(q.allCopies()[0]?.slot).toBe("B100");
+    expect(q.queue().find((i) => i.id === item.id)?.slot).toBe("B100");
+    expect(q.queue().find((i) => i.id === item.id)?.status).toBe("owned");
+    expect([...w.saved.values()].map((c) => c.slot)).toEqual(["B100"]);
+  });
+
+  it("places no scan that waits behind another one when Reset all data comes", async () => {
+    const w = world((c) => created(c));
+    let release = () => {};
+    w.takenGate.p = new Promise<void>((r) => (release = r));
+    const q = w.make();
+    const first = q.scan(codeN(1), add);
+    await tick();
+    const second = q.scan(codeN(2), add);
+    await tick();
+    await q.reset();
+    w.takenGate.p = null;
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    await q.idle();
+    expect(a.slot).toBeNull();
+    expect(b.slot).toBeNull();
     expect(w.saved.size).toBe(0);
+    expect(q.allCopies()).toHaveLength(0);
+    expect(q.queue()).toHaveLength(0);
+    const stored = (await w.kv.get(["scan.copies", "scan.queue"])) as Record<string, unknown[]>;
+    expect(stored["scan.copies"] ?? []).toHaveLength(0);
+    expect(stored["scan.queue"] ?? []).toHaveLength(0);
+  });
+
+  it("places a waiting scan once when two scans come after a failed load", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    w.takenGate.p = new Promise<void>(() => {});
+    void q.scan(codeN(1), refile);
+    await tick();
+    w.takenGate.p = null;
+    w.settingsFail.n = 1;
+    const q2 = w.make();
+    await q2.load();
+    expect(q2.queue().at(-1)?.status).toBe("queued");
+    // The lock is busy while two scans come: both see the waiting scan, and both queue for it.
+    let release = () => {};
+    const busy = new Promise<void>((r) => (release = r));
+    const lock = (
+      q2 as unknown as { exclusive: (f: () => Promise<void>) => Promise<void> }
+    ).exclusive(() => busy);
+    const more = Promise.all([q2.scan(codeN(2), add), q2.scan(codeN(3), add)]);
+    await tick();
+    release();
+    await Promise.all([lock, more]);
+    await q2.idle();
+    const hash1 = await codeHash(codeN(1));
+    const moved = q2.allCopies().find((c) => c.copyId === hash1);
+    // B100, then one move: the refile was placed once.
+    expect(moved?.history.map((h) => h.slot)).toHaveLength(2);
+    expect(q2.queue().every((i) => i.status === "owned")).toBe(true);
+    const slots = q2.allCopies().map((c) => c.slot);
+    expect(new Set(slots).size).toBe(slots.length);
   });
 
   it("counts two jobs on one clone: the first to end does not free it for a sync", async () => {

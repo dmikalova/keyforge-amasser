@@ -234,24 +234,37 @@ export class ScanQueue {
 
   /**
    * PlaceWaiting places the scans that were stored before their copy and slot
-   * were placed (the worker stopped, or a place failed). A scan that already
-   * has the slot on its copy keeps it: it is not picked again.
+   * were placed (the worker stopped, or a place failed). Every decision is
+   * made under the lock, after a new look at the scan: another call may have
+   * placed it, or a reset may have removed it, while this one waited. A scan
+   * that already has the slot on its copy keeps it: it is not picked again.
    */
   private async placeWaiting(): Promise<void> {
     let changed = false;
     for (const e of this.entries.filter((x) => x.placed === false && !this.placing.has(x))) {
       try {
-        const copy = this.copies.get(e.copyId);
-        if (e.item.slot !== null && copy !== undefined && copy.slot === e.item.slot) {
-          if (copy.dirty) {
-            await this.push(copy);
+        await this.exclusive(async () => {
+          if (!this.entries.includes(e) || e.placed !== false || this.placing.has(e)) {
+            return;
           }
-        } else {
-          const hash = e.code === null ? null : await codeHash(e.code);
-          await this.placeEntry(e, hash);
-        }
-        delete e.placed;
-        changed = true;
+          this.placing.add(e);
+          try {
+            const copy = this.copies.get(e.copyId);
+            if (e.item.slot !== null && copy !== undefined && copy.slot === e.item.slot) {
+              if (copy.dirty) {
+                await this.push(copy);
+              }
+            } else {
+              await this.place(e, e.code === null ? null : await codeHash(e.code));
+            }
+            if (this.entries.includes(e)) {
+              delete e.placed;
+              changed = true;
+            }
+          } finally {
+            this.placing.delete(e);
+          }
+        });
       } catch {
         this.paused = true;
         this.state.banner = "A scan could not be filed yet: scan again to retry";
@@ -272,16 +285,6 @@ export class ScanQueue {
       this.busy.delete(id);
     } else {
       this.busy.set(id, n);
-    }
-  }
-
-  /** PlaceEntry places a scan under the lock. */
-  private async placeEntry(e: Entry, hash: string | null): Promise<void> {
-    this.placing.add(e);
-    try {
-      await this.exclusive(() => this.place(e, hash));
-    } finally {
-      this.placing.delete(e);
     }
   }
 
@@ -466,12 +469,20 @@ export class ScanQueue {
     this.entries.push(entry);
     try {
       await this.save();
-      await this.exclusive(() => this.place(entry, hash));
+      await this.exclusive(async () => {
+        // Look again under the lock: Reset all data may have removed the scan.
+        if (!this.entries.includes(entry) || entry.placed !== false) {
+          return;
+        }
+        await this.place(entry, hash);
+        if (this.entries.includes(entry)) {
+          delete entry.placed;
+        }
+      });
       if (!this.entries.includes(entry)) {
         // Reset all data came while it waited: nothing of this scan is written.
         return { ...item };
       }
-      delete entry.placed;
       this.prune();
       await this.save();
     } catch (err) {
@@ -537,18 +548,7 @@ export class ScanQueue {
     }
     const slot = await this.pick(e, copy);
     if (gen !== this.gen) {
-      // The copies were forgotten while the slot was picked. After a reset the
-      // scan is gone and nothing is placed; else start again on the new copies
-      // (and leave a copy that a sync of the new account loaded under this ID).
-      this.state.lastSlot = null;
-      this.state.banner = "";
-      if (this.copies.get(copy.copyId) === copy) {
-        this.copies.delete(copy.copyId);
-      }
-      if (this.entries.includes(e)) {
-        await this.place(e, hash);
-      }
-      return;
+      return this.restart(e, copy, hash);
     }
     if (slot === null) {
       return;
@@ -558,6 +558,27 @@ export class ScanQueue {
     e.item.slot = slot;
     copy.dirty = true;
     await this.push(copy);
+    if (gen !== this.gen) {
+      return this.restart(e, copy, hash);
+    }
+  }
+
+  /**
+   * Restart is for a place whose copies were forgotten while it waited. After
+   * a reset the scan is gone and nothing is placed; else it starts again on
+   * the new copies (and leaves a copy that a sync of the new account loaded
+   * under the same ID).
+   */
+  private async restart(e: Entry, copy: Copy, hash: string | null): Promise<void> {
+    this.state.lastSlot = null;
+    this.state.banner = "";
+    if (this.copies.get(copy.copyId) === copy) {
+      this.copies.delete(copy.copyId);
+    }
+    e.item.slot = null;
+    if (this.entries.includes(e)) {
+      await this.place(e, hash);
+    }
   }
 
   private async pick(e: Entry, copy: Copy): Promise<string | null> {
