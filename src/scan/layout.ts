@@ -281,18 +281,31 @@ const expand = (g: Group, index: number): Box[] => {
   return out;
 };
 
+/** The most positions that the collision checks of one layout walk. */
+const workBudget = 2_000_000;
+
 /**
  * Collides tells if two boxes can have the same slot name: "B1" with
- * capacity 1000 and "B10" with capacity 100 both have "B1050". It is cheap
- * for the many pairs that cannot collide, and walks the positions of one
- * box for the few that can.
+ * capacity 1000 and "B10" with capacity 100 both have "B1050". Most pairs
+ * cannot, and three cheap tests say so: the slots must have the same
+ * length, one head must start the other, and the shorter tail must end the
+ * longer one. The few pairs that pass walk the positions of one box, and
+ * the walk counts against `work`. It returns null when the work is spent.
  */
-const collides = (a: Box, b: Box): boolean => {
+const collides = (a: Box, b: Box, work: { left: number }): boolean | null => {
   if (width(a) + a.head.length + a.tail.length !== width(b) + b.head.length + b.tail.length) {
     return false;
   }
   if (!a.head.startsWith(b.head) && !b.head.startsWith(a.head)) {
     return false;
+  }
+  const [short, long] = a.tail.length <= b.tail.length ? [a.tail, b.tail] : [b.tail, a.tail];
+  if (!long.endsWith(short)) {
+    return false;
+  }
+  work.left -= a.capacity;
+  if (work.left < 0) {
+    return null;
   }
   for (let pos = 0; pos < a.capacity; pos++) {
     if (posOf(b, slotOf(a, pos)) !== null) {
@@ -378,11 +391,19 @@ export const compile = (spec: LayoutSpec): Layout => {
     }
   }
   if (errors.length === 0) {
-    for (let j = 1; j < boxes.length; j++) {
+    const work = { left: workBudget };
+    for (let j = 1; j < boxes.length && errors.length === 0; j++) {
       const b = boxes[j] as Box;
-      const a = boxes.slice(0, j).find((x) => collides(x, b));
-      if (a !== undefined) {
-        err(b.group + 1, `box ${b.id} and box ${a.id} would have the same slot names`);
+      for (const x of boxes.slice(0, j)) {
+        const hit = collides(x, b, work);
+        if (hit === null) {
+          err(0, "the layout is too complex to check: use fewer boxes with the same names");
+          break;
+        }
+        if (hit) {
+          err(b.group + 1, `box ${b.id} and box ${x.id} would have the same slot names`);
+          break;
+        }
       }
     }
   }
@@ -589,47 +610,63 @@ export type Pick = { slot: string; box: Box; newBox: boolean } | { error: string
 const inTaken = (f: Filled, b: Box, pos: number): boolean =>
   (f.taken?.get(b.id) ?? []).some(([from, to]) => pos >= from && pos <= to);
 
+/** Held tells if a position is in use or taken (a blocked one is not). */
+const held = (f: Filled, b: Box, pos: number): boolean =>
+  f.used.has(slotOf(b, pos)) || inTaken(f, b, pos);
+
 /** Free tells if a position can be given: not blocked, not in use, not taken. */
 const free = (f: Filled, b: Box, pos: number): boolean =>
   !isBlocked(b, pos) && !f.used.has(slotOf(b, pos)) && !inTaken(f, b, pos);
+
+const esc = (v: string): string => v.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
+
+/** The most candidates for a new box that one pick looks at. */
+const maxCandidates = 5000;
 
 /**
  * The fill order: the boxes of the layout without the reserved ones, then
  * the new boxes. A new box has the group of the last box of the fill order,
  * its capacity, and the next free index (E6 gives E7). A box with no
  * secondary index counts up its number primary instead; with neither, the
- * layout cannot start a new box.
+ * layout cannot start a new box. A new box never has slot names of a box
+ * of the layout: the index that would make them is skipped.
  */
 class Order {
   readonly auto: Box[];
   private readonly base: Box;
   private readonly top: number | null;
+  private readonly lead: string;
+  private readonly ids: Set<string>;
+  /** The new boxes made so far, and the index of each. */
+  private readonly made: { box: Box; n: number }[] = [];
+  private next = 0;
+  private spent = false;
+
+  private readonly layout: readonly Box[];
 
   constructor(layout: readonly Box[]) {
+    this.layout = layout;
     this.auto = layout.filter((b) => !b.reserved);
     this.base = this.auto[this.auto.length - 1] as Box;
-    const same = layout.filter((b) => this.family(b) === this.family(this.base));
-    const value = (b: Box) => (b.secondary !== null ? b.secondary : b.primaryNum);
-    const top = Math.max(...same.map((b) => value(b) ?? -1));
-    this.top = top < 0 ? null : top;
+    this.ids = new Set(layout.map((b) => b.id));
+    const b = this.base;
+    this.lead = b.secondary !== null ? `${b.prefix}${b.primary}` : b.prefix;
+    if (b.secondary === null && b.primaryNum === null) {
+      this.top = null;
+    } else {
+      // Every box that is named lead + digits + suffix counts, whatever its group.
+      const re = new RegExp(`^${esc(this.lead)}(\\d+)${esc(b.suffix)}$`);
+      let top = -1;
+      for (const x of layout) {
+        const m = re.exec(x.id);
+        top = Math.max(top, m === null ? -1 : Number(m[1]));
+      }
+      this.top = top < 0 ? null : top;
+    }
+    this.next = (this.top ?? 0) + 1;
   }
 
-  /** Family is what the boxes of a new-box run share: the ID without the counting index. */
-  private family(b: Box): string {
-    return b.secondary !== null
-      ? `${b.prefix}|${b.primary}|${b.suffix}`
-      : `${b.prefix}|${b.suffix}|${b.primaryNum === null ? b.primary : ""}`;
-  }
-
-  /** At returns the box at index i of the fill order, or null if no box can follow. */
-  at(i: number): Box | null {
-    if (i < this.auto.length) {
-      return this.auto[i] as Box;
-    }
-    if (this.top === null) {
-      return null;
-    }
-    const n = this.top + (i - this.auto.length) + 1;
+  private candidate(n: number): Box {
     const b = this.base;
     const made: Box =
       b.secondary !== null
@@ -641,6 +678,61 @@ class Order {
     made.blocked = [];
     made.reserved = false;
     return made;
+  }
+
+  /** Grow makes new boxes until there are `count`, or no more can be made. */
+  private grow(count: number): void {
+    const work = { left: workBudget };
+    while (this.made.length < count && !this.spent) {
+      if (this.next - (this.top ?? 0) > maxCandidates) {
+        this.spent = true;
+        break;
+      }
+      const n = this.next++;
+      const box = this.candidate(n);
+      if (!this.ids.has(box.id) && !this.layout.some((x) => collides(x, box, work) !== false)) {
+        this.made.push({ box, n });
+      }
+    }
+  }
+
+  /** At returns the box at index i of the fill order, or null if no box can follow. */
+  at(i: number): Box | null {
+    if (i < this.auto.length) {
+      return this.auto[i] as Box;
+    }
+    if (this.top === null) {
+      return null;
+    }
+    this.grow(i - this.auto.length + 1);
+    return this.made[i - this.auto.length]?.box ?? null;
+  }
+
+  /** IndexOfNew returns the index of the new box with the number n, or null. */
+  private indexOfNew(n: number): number | null {
+    if (this.top === null || n <= this.top || n - this.top > maxCandidates) {
+      return null;
+    }
+    for (;;) {
+      const at = this.made.findIndex((m) => m.n === n);
+      if (at >= 0) {
+        return this.auto.length + at;
+      }
+      if (this.next > n || this.spent) {
+        return null;
+      }
+      this.grow(this.made.length + 1);
+    }
+  }
+
+  /** IndexOfId returns the fill index of a box ID that is not in the layout, or null. */
+  indexOfId(id: string): { i: number; capacity: number } | null {
+    if (this.top === null || this.ids.has(id)) {
+      return null;
+    }
+    const m = new RegExp(`^${esc(this.lead)}(\\d+)${esc(this.base.suffix)}$`).exec(id);
+    const i = m === null ? null : this.indexOfNew(Number(m[1]));
+    return i === null ? null : { i, capacity: this.base.baseCapacity };
   }
 
   /** Locate returns the index of the box and the position of a slot, or null. */
@@ -656,14 +748,12 @@ class Order {
     }
     const b = this.base;
     const w = width({ ...b, capacity: b.baseCapacity });
-    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
-    const lead = b.secondary !== null ? `${b.prefix}${b.primary}` : b.prefix;
-    const m = new RegExp(`^${esc(lead)}(\\d+)(\\d{${w}})${esc(b.suffix)}$`).exec(slot);
-    const num = m === null ? 0 : Number(m[1]);
-    if (m !== null && num > this.top && Number(m[2]) < b.baseCapacity && b.secondary !== null) {
-      return { i: this.auto.length + (num - this.top) - 1, pos: Number(m[2]) };
+    const m = new RegExp(`^${esc(this.lead)}(\\d+)(\\d{${w}})${esc(b.suffix)}$`).exec(slot);
+    if (m === null || Number(m[2]) >= b.baseCapacity) {
+      return null;
     }
-    return null;
+    const i = this.indexOfNew(Number(m[1]));
+    return i === null ? null : { i, pos: Number(m[2]) };
   }
 }
 
@@ -689,9 +779,13 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
     if (box === undefined) {
       return { error: `box ${id} is not in the layout` };
     }
+    // After the highest slot that is in use or taken, then past blocked positions.
     let pos = box.capacity;
-    while (pos > 0 && free(filled, box, pos - 1)) {
+    while (pos > 0 && !held(filled, box, pos - 1)) {
       pos--;
+    }
+    while (pos < box.capacity && !free(filled, box, pos)) {
+      pos++;
     }
     if (pos >= box.capacity) {
       return { error: `box ${box.id} is full` };
@@ -717,8 +811,16 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
         }
       }
       for (const [id, ranges] of filled.taken ?? []) {
-        const at = order.auto.findIndex((b) => b.id === id);
-        const top = ranges.reduce((m, r) => Math.max(m, r[1]), -1);
+        const inLayout = order.auto.findIndex((b) => b.id === id);
+        const beyond = inLayout >= 0 ? null : order.indexOfId(id);
+        const at = inLayout >= 0 ? inLayout : (beyond?.i ?? -1);
+        const cap =
+          inLayout >= 0 ? (order.auto[inLayout] as Box).capacity : (beyond?.capacity ?? 0);
+        // A stale range past the capacity does not count: clamp it to the box.
+        const top = ranges.reduce(
+          (m, r) => (r[0] < cap ? Math.max(m, Math.min(r[1], cap - 1)) : m),
+          -1,
+        );
         if (at >= 0 && top >= 0 && later({ i: at, pos: top })) {
           start = { i: at, pos: top };
         }

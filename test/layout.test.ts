@@ -145,11 +145,28 @@ describe("blocked ranges", () => {
     expect(slot(nextSlot(boxes, filled(["A105", "A106"]), "fillGaps"))).toBe("A107");
   });
 
-  it("counts a blocked end as a full reserved box", () => {
+  it("steps past blocked positions in a reserved box", () => {
     const r: LayoutSpec = structuredClone(spec);
     (r.groups[0] as { reserved?: boolean }).reserved = true;
     const b = boxesOf(r);
-    expect(slot(nextSlot(b, filled(), { reserved: "A1" }))).toBe("error: box A1 is full");
+    expect(slot(nextSlot(b, filled(), { reserved: "A1" }))).toBe("A105");
+    // Blocked positions at the end do not make a box with room full.
+    const tail: LayoutSpec = {
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 1 },
+          capacity: 60,
+          reserved: true,
+        },
+      ],
+      blocked: [{ box: "A1", from: 50, to: 59 }],
+    };
+    const t = boxesOf(tail);
+    expect(slot(nextSlot(t, filled(), { reserved: "A1" }))).toBe("A100");
+    expect(slot(nextSlot(t, filled(["A149"]), { reserved: "A1" }))).toBe("error: box A1 is full");
+    expect(slot(nextSlot(t, filled(["A148"]), { reserved: "A1" }))).toBe("A149");
   });
 
   it("rejects a blocked range outside the box or on an unknown box", () => {
@@ -436,5 +453,107 @@ describe("taken ranges", () => {
   it("works with both the set and the ranges", () => {
     const taken = new Map<string, [number, number][]>([["A1", [[0, 9]]]]);
     expect(slot(nextSlot(boxes, filled(["A110"], null, taken), "fillGaps"))).toBe("A111");
+  });
+});
+
+describe("review fixes", () => {
+  it("checks a heavy layout in well under a second", () => {
+    // 200 groups with the same heads and different 2-letter suffixes, capacity 10 000.
+    const letter = (n: number) => String.fromCharCode(65 + n);
+    const groups = Array.from({ length: 200 }, (_, i) => ({
+      primary: { kind: "letters" as const, from: "A", to: "E" },
+      suffix: `${letter(Math.floor(i / 26))}${letter(i % 26)}`,
+      capacity: 10_000,
+    }));
+    const text = JSON.stringify({ v: 2, groups });
+    expect(text.length).toBeLessThan(20_000);
+    const t = performance.now();
+    const l = parseLayout(text);
+    expect(performance.now() - t).toBeLessThan(200);
+    expect(l.errors).toBeUndefined();
+    expect(l.boxes).toHaveLength(1000);
+  });
+
+  it("does not give a new box the slot names of another group", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "E", to: "E" },
+          secondary: { from: 1, to: 6 },
+          capacity: 1000,
+        },
+        {
+          prefix: "E",
+          primary: { kind: "numbers", from: 70, to: 70 },
+          capacity: 100,
+          reserved: true,
+        },
+      ],
+    });
+    const p = nextSlot(b, filled(["E6999"], "E6999"), "append");
+    expect(slot(p)).not.toBe("E7000");
+    expect("box" in p && p.box.id).toBe("E71");
+  });
+
+  it("goes on after a new box of a number layout, not back to its gap", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [{ primary: { kind: "numbers", from: 1, to: 2 }, capacity: 100 }],
+    });
+    const used = ["300", "301", "302", "304", "349"].map((x) => x);
+    expect(slot(nextSlot(b, filled(used, "349"), "append"))).toBe("350");
+    expect(slot(nextSlot(b, filled(used), "append"))).toBe("350");
+    expect(slot(nextSlot(b, filled(used), "fillGaps"))).toBe("100");
+  });
+
+  it("appends after the taken ranges of a new box", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 2 },
+          capacity: 100,
+          perBox: { A1: 60 },
+        },
+        {
+          primary: { kind: "letters", from: "B", to: "B" },
+          secondary: { from: 3, to: 4 },
+          capacity: 100,
+        },
+      ],
+    });
+    const taken = new Map<string, [number, number][]>([
+      ["A1", [[0, 9]]],
+      ["B5", [[0, 5]]],
+    ]);
+    expect(slot(nextSlot(b, filled([], null, taken), "append"))).toBe("B506");
+  });
+
+  it("ignores a stale taken range past the capacity of a box", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 2 },
+          capacity: 100,
+          perBox: { A1: 60 },
+        },
+      ],
+    });
+    const taken = new Map<string, [number, number][]>([
+      [
+        "A1",
+        [
+          [0, 9],
+          [70, 80],
+        ],
+      ],
+    ]);
+    expect(slot(nextSlot(b, filled([], null, taken), "append"))).toBe("A110");
+    const clipped = new Map<string, [number, number][]>([["A1", [[50, 80]]]]);
+    expect(slot(nextSlot(b, filled([], null, clipped), "append"))).toBe("A200");
   });
 });
