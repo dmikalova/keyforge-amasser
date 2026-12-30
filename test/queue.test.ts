@@ -40,6 +40,8 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
   const saveGate: { p: Promise<void> | null } = { p: null };
   /** The next `n` reads of the settings fail. */
   const settingsFail = { n: 0 };
+  /** After `skip` reads, the next reads of the settings wait for `p`. */
+  const settingsHold: { skip: number; p: Promise<void> | null } = { skip: 0, p: null };
   const copiesMode: { gate: Promise<void> | null; hang: boolean } = { gate: null, hang: false };
   const mv: MvScan = {
     register: (_t, code) => {
@@ -101,12 +103,19 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       mv,
       kfc,
       token: () => Promise.resolve(tokenOk.on ? "tok" : null),
-      settings: () => {
+      settings: async () => {
         if (settingsFail.n > 0) {
           settingsFail.n--;
-          return Promise.reject(new Error("settings"));
+          throw new Error("settings");
         }
-        return Promise.resolve(settings);
+        if (settingsHold.p !== null) {
+          if (settingsHold.skip > 0) {
+            settingsHold.skip--;
+          } else {
+            await settingsHold.p;
+          }
+        }
+        return settings;
       },
       syncBudgetMs: 200,
       now: () => t,
@@ -128,6 +137,7 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
     copiesMode,
     saveGate,
     settingsFail,
+    settingsHold,
     advance,
     mv,
     mvCalls,
@@ -1402,6 +1412,136 @@ describe("placing and the sync", () => {
     };
     // Make the link slow (it asks MV), sync meanwhile, then let it finish.
     w.known.clear();
+    const linking = q.linkClone(clone.copyId, { code: codeN(5) });
+    await tick();
+    await q.sync();
+    release();
+    await linking;
+    expect(q.allCopies().find((x) => x.copyId === clone.copyId)?.deckId).not.toBeNull();
+  });
+});
+
+describe("quick scans, reset and a new account", () => {
+  const refile: ScanOpts = { mode: "refile", fileAway: true };
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+
+  it("places a scan once when a second scan comes while the first one stores itself", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const real = w.kv.set.bind(w.kv);
+    let open = () => {};
+    const gate = new Promise<void>((r) => (open = r));
+    let held = false;
+    w.kv.set = async (items) => {
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      return real(items);
+    };
+    const first = q.scan(codeN(1), refile);
+    // The first scan is stored and waits for its save: the second one finds it unplaced.
+    await tick();
+    const second = q.scan(codeN(2), add);
+    await tick();
+    open();
+    const [a, b] = await Promise.all([first, second]);
+    await q.idle();
+    const rows = q.queue();
+    // Either scan may get B101 first: the deck of the refile moves once, not twice.
+    const slots = [a, b].map((x) => rows.find((i) => i.id === x.id)?.slot);
+    expect(new Set(slots)).toEqual(new Set(["B101", "B102"]));
+    const hash1 = await codeHash(codeN(1));
+    const moved = q.allCopies().find((c) => c.copyId === hash1);
+    expect(moved?.history.map((h) => h.slot)).toHaveLength(2);
+    expect(q.allCopies()).toHaveLength(2);
+  });
+
+  it("writes nothing after Reset all data that comes while a scan waits for its pick", async () => {
+    const w = world((c) => created(c));
+    let release = () => {};
+    w.takenGate.p = new Promise<void>((r) => (release = r));
+    const q = w.make();
+    const pending = q.scan(codeN(1), add);
+    await tick();
+    await q.reset();
+    w.takenGate.p = null;
+    release();
+    await pending;
+    await q.idle();
+    const stored = (await w.kv.get(["scan.copies", "scan.queue"])) as Record<string, unknown[]>;
+    expect(stored["scan.copies"] ?? []).toHaveLength(0);
+    expect(stored["scan.queue"] ?? []).toHaveLength(0);
+    expect(w.saved.size).toBe(0);
+    expect(q.queue()).toHaveLength(0);
+    expect(q.allCopies()).toHaveLength(0);
+  });
+
+  it("keeps the copy that the new account already has when the old pick ends", async () => {
+    const w = world((c) => created(c));
+    let release = () => {};
+    w.takenGate.p = new Promise<void>((r) => (release = r));
+    const q = w.make();
+    const pending = q.scan(codeN(1), add);
+    await tick();
+    await q.forgetCopies();
+    // The new account has this deck at B205 on kf.c; a sync loads it.
+    const hash = await codeHash(codeN(1));
+    w.saved.set(hash, {
+      copyId: hash,
+      hash,
+      deckId: uuidOf(codeN(1)),
+      slot: "B205",
+      status: "owned",
+      clone: false,
+      history: [{ at: 1, slot: "B205", status: "owned" }],
+      dirty: false,
+    });
+    await q.sync();
+    w.takenGate.p = null;
+    release();
+    await pending;
+    await q.idle();
+    const copies = q.allCopies();
+    expect(copies).toHaveLength(1);
+    expect(copies[0]?.slot).toBe("B205");
+    expect(copies[0]?.history).toHaveLength(1);
+    expect(w.saved.get(hash)?.slot).toBe("B205");
+    expect(q.queue()[0]?.slot).toBe("B205");
+  });
+
+  it("sends nothing of the old login when the copies are forgotten while the layout is read", async () => {
+    const w = world((c) => created(c));
+    let release = () => {};
+    w.settingsHold.skip = 1;
+    w.settingsHold.p = new Promise<void>((r) => (release = r));
+    const q = w.make();
+    const pending = q.scan(codeN(1), add);
+    await tick();
+    await q.forgetCopies();
+    w.settingsHold.p = null;
+    release();
+    await pending;
+    await q.idle();
+    expect(w.saved.size).toBe(0);
+  });
+
+  it("counts two jobs on one clone: the first to end does not free it for a sync", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    const c = await q.scan(`C-${codeN(9)}`, add);
+    await q.idle();
+    const clone = q.allCopies().find((x) => x.copyId === c.copyId) as Copy;
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const real = w.mv.deckIdForCode.bind(w.mv);
+    w.mv.deckIdForCode = async (code) => {
+      await gate;
+      return real(code);
+    };
     const linking = q.linkClone(clone.copyId, { code: codeN(5) });
     await tick();
     await q.sync();

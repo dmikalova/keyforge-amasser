@@ -184,7 +184,7 @@ export class ScanQueue {
   /** The copies that a push to kf.c carries now. */
   private readonly inflight = new Set<string>();
   /** The copies that a placing or a link works on: a sync leaves them alone. */
-  private readonly busy = new Set<string>();
+  private readonly busy = new Map<string, number>();
   /** The scans that are being placed now. */
   private readonly placing = new Set<Entry>();
   /** The last layout text and its boxes, so that a push does not parse it again. */
@@ -259,6 +259,19 @@ export class ScanQueue {
     }
     if (changed) {
       await this.save().catch(() => undefined);
+    }
+  }
+
+  private hold(id: string): void {
+    this.busy.set(id, (this.busy.get(id) ?? 0) + 1);
+  }
+
+  private release(id: string): void {
+    const n = (this.busy.get(id) ?? 1) - 1;
+    if (n <= 0) {
+      this.busy.delete(id);
+    } else {
+      this.busy.set(id, n);
     }
   }
 
@@ -448,19 +461,29 @@ export class ScanQueue {
     item.clone = entry.clone;
     // Store the scan before it waits for its place: a worker that stops keeps it.
     entry.placed = false;
+    // This scan places itself: placeWaiting must not place it too.
+    this.placing.add(entry);
     this.entries.push(entry);
     try {
       await this.save();
-      await this.placeEntry(entry, hash);
+      await this.exclusive(() => this.place(entry, hash));
+      if (!this.entries.includes(entry)) {
+        // Reset all data came while it waited: nothing of this scan is written.
+        return { ...item };
+      }
+      delete entry.placed;
+      this.prune();
+      await this.save();
     } catch (err) {
-      // No stuck scan: take it out, with its code, and tell the caller.
+      // No stuck scan: take it out, with its code, and tell the caller. The
+      // removal is best effort: if this save fails too, the stored scan is
+      // placed again after a restart, as a scan that the user saw fail.
       this.entries = this.entries.filter((x) => x !== entry);
       await this.save().catch(() => undefined);
       throw err;
+    } finally {
+      this.placing.delete(entry);
     }
-    delete entry.placed;
-    this.prune();
-    await this.save();
     // The answer is the item as the user queued it, before the loop starts on it.
     const queued = { ...item };
     this.paused = false;
@@ -491,11 +514,11 @@ export class ScanQueue {
     }
     e.copyId = copy.copyId;
     e.item.copyId = copy.copyId;
-    this.busy.add(copy.copyId);
+    this.hold(copy.copyId);
     try {
       await this.fill(e, copy, hash, gen);
     } finally {
-      this.busy.delete(copy.copyId);
+      this.release(copy.copyId);
     }
   }
 
@@ -514,11 +537,17 @@ export class ScanQueue {
     }
     const slot = await this.pick(e, copy);
     if (gen !== this.gen) {
-      // The copies were forgotten while the slot was picked: start again on the new ones.
-      this.copies.delete(copy.copyId);
+      // The copies were forgotten while the slot was picked. After a reset the
+      // scan is gone and nothing is placed; else start again on the new copies
+      // (and leave a copy that a sync of the new account loaded under this ID).
       this.state.lastSlot = null;
       this.state.banner = "";
-      await this.place(e, hash);
+      if (this.copies.get(copy.copyId) === copy) {
+        this.copies.delete(copy.copyId);
+      }
+      if (this.entries.includes(e)) {
+        await this.place(e, hash);
+      }
       return;
     }
     if (slot === null) {
@@ -690,11 +719,11 @@ export class ScanQueue {
     if (copy.deckId !== null) {
       throw new Error("This clone is already linked");
     }
-    this.busy.add(copyId);
+    this.hold(copyId);
     try {
       await this.link(copy, copyId, to);
     } finally {
-      this.busy.delete(copyId);
+      this.release(copyId);
     }
   }
 
@@ -1089,9 +1118,14 @@ export class ScanQueue {
     if (this.inflight.has(copy.copyId)) {
       return;
     }
+    const gen = this.gen;
     this.inflight.add(copy.copyId);
     try {
       await this.track(copy);
+      // The copies were forgotten while the layout was read: this copy is not of this login.
+      if (gen !== this.gen) {
+        return;
+      }
       const sent = this.fp(copy, false);
       await this.d.kfc.saveCopy(copy, signal);
       // A change that came while the copy was on its way still has to go.
