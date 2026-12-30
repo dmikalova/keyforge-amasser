@@ -32,6 +32,10 @@ const libraryKey = (t: Target, a: Account): string =>
 /** AccoladesKey names the accolade counts last sent to a keyforge.cards account. */
 const accoladesKey = (a: Account): string => `accolades.kfc.${a.id}`;
 
+/** KfcOff is the warning of a sync that skips a connected keyforge.cards account. */
+export const kfcOff =
+  'keyforge.cards copy is off: turn on "Copy MV decks to KF Decks" in the settings';
+
 /** NotesKey names the time of the last notes sync. */
 const notesKey = "notes.last";
 
@@ -159,6 +163,12 @@ export class Engine {
   private added: Partial<Record<Site, number>> = {};
   /** The target accounts that the running sync went through. */
   private checked = 0;
+  /** Whether the running sync met a sign-out, a missing access, a warning, a removal or a notes write. */
+  private problems = false;
+  /** The decks that the running sync sent to keyforge.cards and that its done map lacked. */
+  private sent = 0;
+  /** Whether the keyforge.cards account had no done map before the running sync. */
+  private firstKfc = false;
 
   private readonly d: Deps;
   private readonly p: Pace;
@@ -220,6 +230,9 @@ export class Engine {
 
   /** Say logs one line of the running sync. */
   private say(text: string, fields: LogFields = {}): void {
+    if (fields.level === "warn" || fields.level === "error") {
+      this.problems = true;
+    }
     this.d.log(text, { ...fields, run: this.run });
   }
 
@@ -292,6 +305,9 @@ export class Engine {
     this.errors = [];
     this.added = {};
     this.checked = 0;
+    this.problems = false;
+    this.sent = 0;
+    this.firstKfc = false;
     this.accolades = new Map();
     this.noAccess = new Set();
     this.run = now();
@@ -317,11 +333,17 @@ export class Engine {
         return;
       }
       for (const a of await store.accounts("mv")) {
+        if (a.signedOut) {
+          this.problems = true;
+        }
         if (await this.reach("mv")) {
           await this.each(a, signal, () => this.mvAccount(a, signal));
         }
       }
       for (const t of targets) {
+        if (t === "kfc" && !settings.targets.kfc && (await store.accounts("kfc")).length > 0) {
+          this.say(kfcOff, { site: "kfc", step: "mine", level: "warn" });
+        }
         if (!settings.targets[t] || !(await this.reach(t))) {
           continue;
         }
@@ -329,7 +351,11 @@ export class Engine {
           if (settings.off.includes(accountKey(a))) {
             continue;
           }
-          this.checked++;
+          if (a.signedOut) {
+            this.problems = true;
+          } else {
+            this.checked++;
+          }
           await this.each(a, signal, () => this.target(t, a, settings, signal));
         }
       }
@@ -359,10 +385,22 @@ export class Engine {
         .filter(([, n]) => n > 0)
         .map(([site, n]) => `${siteNames[site as Site]} +${n}`);
       const nothing =
-        added.length === 0 && this.errors.length === 0 && !signal.aborted && this.checked > 0;
+        added.length === 0 &&
+        this.sent === 0 &&
+        !this.problems &&
+        this.errors.length === 0 &&
+        !signal.aborted &&
+        this.checked > 0;
       const summary = [
         `in ${Math.round((now() - this.run) / 1000)} s`,
         ...(added.length === 0 ? [] : [`added ${added.join(", ")}`]),
+        ...(this.sent === 0
+          ? []
+          : [
+              this.firstKfc
+                ? `first sync: sent ${this.sent} decks to ${siteNames.kfc}`
+                : `sent ${this.sent} to ${siteNames.kfc}`,
+            ]),
         ...(nothing ? ["everything is already synced"] : []),
         ...(this.errors.length === 0 ? [] : [`${this.errors.length} errors`]),
         ...(signal.aborted ? ["cancelled"] : []),
@@ -637,6 +675,7 @@ export class Engine {
     if (remove.length === 0) {
       return;
     }
+    this.problems = true;
     let ids = await store.siteIds("dok", a.id);
     if (remove.some((id) => ids[id] === undefined)) {
       await this.dokLibrary(a, signal);
@@ -744,6 +783,7 @@ export class Engine {
     }
     const ids = await store.siteIds("tco", a.id);
     for (const id of gone.filter((g) => done[g] === "ok")) {
+      this.problems = true;
       const tcoId = ids[id];
       if (tcoId !== undefined && tcoId !== "") {
         await retry((t) => tco.remove(t, tcoId, signal));
@@ -761,6 +801,7 @@ export class Engine {
     const { store, kfc } = this.d;
     const done = await store.done("kfc", a.id);
     const todo = want.filter((id) => done[id] === undefined);
+    this.firstKfc = Object.keys(done).length === 0;
     this.say(`${siteNames.kfc} ${a.username}: ${want.length} decks wanted, ${todo.length} to add`, {
       site: "kfc",
       account: a.username,
@@ -769,7 +810,7 @@ export class Engine {
     for (let i = 0; i < todo.length; i += 500) {
       const batch = todo.slice(i, i + 500);
       await kfc.mine(a.token, batch, signal);
-      this.count("kfc", batch.length);
+      this.sent += batch.length;
       await store.markDone("kfc", a.id, Object.fromEntries(batch.map((id) => [id, "ok"])));
       await this.progress(
         `${siteNames.kfc} ${a.username}: ${Math.min(i + 500, todo.length)}/${todo.length}`,
@@ -777,6 +818,7 @@ export class Engine {
     }
     const remove = gone.filter((id) => done[id] === "ok");
     for (let i = 0; i < remove.length; i += 500) {
+      this.problems = true;
       const batch = remove.slice(i, i + 500);
       await kfc.unmine(a.token, batch, signal);
       await store.unmarkDone("kfc", a.id, batch);
@@ -821,6 +863,25 @@ export class Engine {
         step: "accolades",
       },
     );
+  }
+
+  /**
+   * ConnectedKfc runs after a keyforge.cards sign-in. Settings kept on the
+   * account win. A new account of a person who never saved settings gets the
+   * copy turned on: the stored "off" is then the old default, not a choice.
+   */
+  async connectedKfc(known: boolean): Promise<void> {
+    await this.settingsSync();
+    const local = await this.d.store.settings();
+    if (known || local.updatedAt !== 0 || local.targets.kfc) {
+      return;
+    }
+    await this.d.store.setSettings({
+      ...local,
+      targets: { ...local.targets, kfc: true },
+      updatedAt: this.d.now(),
+    });
+    await this.settingsSync();
   }
 
   /**
@@ -935,9 +996,13 @@ export class Engine {
       const dt = (dokTags.get(id) ?? []).sort();
       const tags = tagNames === null ? kd.tags : mergeTags(b.tags, dt, kd.tags);
       if (copyNotes && settled && note !== dn) {
+        this.problems = true;
         await dok.setNotes(da.token, dokId, note, signal);
       }
       if (tagNames !== null) {
+        if (tags.join(" ") !== dt.join(" ")) {
+          this.problems = true;
+        }
         for (const t of tags.filter((x) => !dt.includes(x))) {
           let tagId = tagIdByName.get(t);
           if (tagId === undefined) {
@@ -967,6 +1032,9 @@ export class Engine {
           `${siteNames.kfc}. Each keeps its own note until one side changes or a winner is set.`,
         { step: "notes", level: "warn" },
       );
+    }
+    if (push.length > 0) {
+      this.problems = true;
     }
     for (let i = 0; i < push.length; i += 200) {
       await kfc.setNotes(ka.token, push.slice(i, i + 200), signal);

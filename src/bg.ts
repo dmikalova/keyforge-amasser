@@ -501,6 +501,7 @@ const handle = async (r: Request): Promise<unknown> => {
     }
     case "CONNECT_KFC": {
       const u = await kfc.connect(r.token);
+      const known = (await store.accounts("kfc")).some((a) => a.id === u.id);
       for (const a of await store.accounts("kfc")) {
         if (a.id !== u.id || a.token !== r.token) {
           await kfc.revoke(a.token).catch(() => {});
@@ -518,7 +519,7 @@ const handle = async (r: Request): Promise<unknown> => {
         signedOut: false,
         seen: Date.now(),
       });
-      await engine.settingsSync().catch(() => {});
+      await engine.connectedKfc(known).catch(() => {});
       return state();
     }
     case "AUTH_DOK":

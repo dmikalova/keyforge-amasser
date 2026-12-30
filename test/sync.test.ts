@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { defaults } from "../src/settings.ts";
+import { kfcOff } from "../src/sync.ts";
 import { legacy } from "../src/store.ts";
 import type { Account, Settings } from "../src/types.ts";
 import { deckIds, mvDecks, rig } from "./fakes.ts";
@@ -279,6 +280,182 @@ describe("first sync to keyforge.cards", () => {
     expect(r.net.count("POST", /\/api\/amasser\/mine$/)).toBe(0);
     const end = (await r.store.log()).find((e) => e.step === "end");
     expect(end?.text).toMatch(/^sync end in \d+ s; everything is already synced$/);
+  });
+});
+
+describe("connecting keyforge.cards", () => {
+  const rigWith = (remote: Settings | null) => {
+    const r = rig();
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: remote },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+    }));
+    return r;
+  };
+  const puts = (r: ReturnType<typeof rig>) =>
+    r.net.calls
+      .filter((c) => c.method === "PUT")
+      .map((c) => (c.body as { settings: Settings }).settings);
+
+  it("turns the copy on for a new account of a person who never saved settings", async () => {
+    const r = rigWith(null);
+    // Migration stored the old default.
+    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    await r.engine.connectedKfc(false);
+    const s = await r.store.settings();
+    expect(s.targets.kfc).toBe(true);
+    expect(s.updatedAt).toBeGreaterThan(0);
+    expect(puts(r).at(-1)?.targets.kfc).toBe(true);
+  });
+
+  it("lets the settings kept on keyforge.cards win", async () => {
+    const remote = { ...defaults(), updatedAt: 5 };
+    remote.targets.kfc = false;
+    const r = rigWith(remote);
+    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    await r.engine.connectedKfc(false);
+    expect((await r.store.settings()).targets.kfc).toBe(false);
+    expect(puts(r).some((x) => x.targets.kfc)).toBe(false);
+  });
+
+  it("does not flip an account that was connected before or a saved choice", async () => {
+    for (const [known, updatedAt] of [
+      [true, 0],
+      [false, 7],
+    ] as const) {
+      const r = rigWith(null);
+      await r.store.setSettings({
+        ...defaults(),
+        targets: { dok: false, tco: false, kfc: false },
+        updatedAt,
+      });
+      await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+      await r.engine.connectedKfc(known);
+      expect((await r.store.settings()).targets.kfc).toBe(false);
+    }
+  });
+});
+
+describe("the end of a sync", () => {
+  const mine = "https://decks.keyforge.cards/api/amasser/mine";
+  const rigKfc = async (f: (s: Settings) => void = () => {}) => {
+    const r = rig();
+    await withSettings(r, (s) => {
+      s.targets.kfc = true;
+      f(s);
+    });
+    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    mvDecks(r.net, "u1", () => deckIds(3));
+    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("POST", mine, () => ({ status: 204 }));
+    r.net.on("POST", "https://decks.keyforge.cards/api/amasser/unmine", () => ({ status: 204 }));
+    return r;
+  };
+  const end = async (r: ReturnType<typeof rig>) =>
+    (await r.store.log()).find((e) => e.step === "end")?.text ?? "";
+  const again = async (r: ReturnType<typeof rig>) => {
+    await run(r);
+    await r.store.clearLog();
+    await run(r);
+  };
+
+  it("names the first send and does not call it added", async () => {
+    const r = await rigKfc();
+    await run(r);
+    expect(await end(r)).toMatch(/^sync end in \d+ s; first sync: sent 3 decks to keyforge.cards$/);
+  });
+
+  it("says sent, not synced, for a later run that sent decks", async () => {
+    const r = await rigKfc();
+    await run(r);
+    await r.store.clearLog();
+    const [first] = Object.keys(await r.store.done("kfc", "k1"));
+    await r.store.unmarkDone("kfc", "k1", [first ?? ""]);
+    await run(r);
+    expect(await end(r)).toMatch(/; sent 1 to keyforge.cards$/);
+  });
+
+  it("says everything is synced when done already had every deck", async () => {
+    const r = await rigKfc();
+    await again(r);
+    expect(await end(r)).toMatch(/; everything is already synced$/);
+  });
+
+  it("does not say it after a signed-out target account", async () => {
+    const r = await rigKfc();
+    await run(r);
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh", signedOut: true }));
+    await r.store.clearLog();
+    await run(r);
+    expect(await end(r)).not.toContain("already synced");
+  });
+
+  it("does not say it after a signed-out MV account", async () => {
+    const r = await rigKfc();
+    await run(r);
+    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good", signedOut: true }));
+    await r.store.clearLog();
+    await run(r);
+    expect(await end(r)).not.toContain("already synced");
+  });
+
+  it("does not say it when a site has no access", async () => {
+    const r = await rigKfc((s) => (s.targets.dok = true));
+    await r.store.putAccount(account({ site: "dok", id: "amy" }));
+    r.noAccess.add("dok");
+    await again(r);
+    expect(await end(r)).not.toContain("already synced");
+  });
+
+  it("does not say it after a failed DoK import that is a warning", async () => {
+    const r = await rigKfc((s) => (s.targets.dok = true));
+    await r.store.putAccount(account({ site: "dok", id: "amy" }));
+    r.net.on("GET", "https://decksofkeyforge.com/api/users/secured/your-user", () => ({
+      json: { username: "amy" },
+    }));
+    r.net.on("POST", "https://decksofkeyforge.com/api/decks/filter", () => ({
+      json: { decks: [] },
+    }));
+    r.net.on("POST", /\/api\/decks\/.*\/import-and-add/, () => ({
+      status: 417,
+      json: { message: "No deck found with Master Vault Deck Id: x" },
+    }));
+    await run(r);
+    expect(await end(r)).not.toContain("already synced");
+  });
+
+  it("does not say it after a removal", async () => {
+    const r = await rigKfc((s) => (s.remove.kfc = true));
+    await run(r);
+    await r.store.addGone("u1", ["z"]);
+    await r.store.markDone("kfc", "k1", { z: "ok" });
+    await r.store.clearLog();
+    await run(r);
+    expect(r.net.count("POST", /\/api\/amasser\/unmine$/)).toBe(1);
+    expect(await end(r)).not.toContain("already synced");
+  });
+
+  it("warns once a run when a connected keyforge.cards account is off", async () => {
+    const r = await rigKfc((s) => (s.targets.kfc = false));
+    await run(r);
+    const lines = (await r.store.log()).filter((e) => e.text === kfcOff);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.level).toBe("warn");
+    expect(r.net.count("POST", mine)).toBe(0);
+    expect(await end(r)).not.toContain("already synced");
   });
 });
 
