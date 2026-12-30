@@ -292,9 +292,7 @@ const init = async (): Promise<void> => {
   if (s.state === "running" && !engine.busy() && Date.now() - s.heartbeat > pace.stale) {
     await store.setStatus({ state: "idle", stage: "", error: "The sync stopped. Start it again." });
   }
-  if (await engine.recoverConnect().catch(() => false)) {
-    engine.again("signin");
-  }
+  await engine.afterRestart().catch(() => {});
   await updateAlarm();
 };
 
@@ -470,7 +468,7 @@ const handle = async (r: Request): Promise<unknown> => {
       return state();
     case "RESET": {
       engine.cancel();
-      await engine.dropConnect(true, true);
+      await engine.dropConnect(true);
       await engine.wait().catch(() => {});
       for (const a of await store.accounts("kfc")) {
         await kfc.revoke(a.token).catch(() => {});
@@ -497,6 +495,7 @@ const handle = async (r: Request): Promise<unknown> => {
     }
     case "REMOVE_ACCOUNT": {
       if (r.site === "kfc") {
+        engine.cancel();
         await engine.dropConnect(true);
         const a = (await store.accounts("kfc")).find((x) => x.id === r.id);
         if (a !== undefined) {

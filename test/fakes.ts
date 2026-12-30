@@ -85,7 +85,20 @@ export class FakeFetch {
         // A 204 must have a null body.
         const body = a.json === undefined ? null : JSON.stringify(a.json);
         const res = new Response(body, { status: a.status ?? 200 });
-        return this.hold === null ? Promise.resolve(res) : this.hold.then(() => res);
+        const hold = this.hold;
+        if (hold === null) {
+          return Promise.resolve(res);
+        }
+        // A held call ends with the signal of its caller, like a real fetch.
+        return new Promise((resolve, reject) => {
+          const sig = init?.signal;
+          const stop = () => reject(sig?.reason ?? new Error("aborted"));
+          if (sig?.aborted) {
+            stop();
+          }
+          sig?.addEventListener("abort", stop, { once: true });
+          void hold.then(() => resolve(res));
+        });
       }
     }
     return Promise.resolve(

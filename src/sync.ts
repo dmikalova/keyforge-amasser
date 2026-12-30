@@ -184,12 +184,6 @@ export class Engine {
   private firstKfc = false;
   /** Whether the running sync clears the done map of a keyforge.cards account. */
   private resyncKfc = false;
-  /** The deferred connect of this worker, with the epoch it belongs to. */
-  private deferred: { epoch: number; done: Promise<void> } | null = null;
-  /** Reset and a removed account end a pending connect: its epoch changes. */
-  private epoch = 0;
-  /** The connect that runs now, and the controller that a reset aborts. */
-  private recovery: { done: Promise<boolean>; ctrl: AbortController } | null = null;
   private connects = 0;
 
   private readonly d: Deps;
@@ -334,7 +328,6 @@ export class Engine {
     this.accolades = new Map();
     this.noAccess = new Set();
     this.run = now();
-    await this.recoverConnect(signal).catch(() => {});
     this.say(`sync start: ${reason}${only === "" ? "" : ` (${only})`}`, { step: "start" });
     this.d.notify(
       await store.setStatus({
@@ -347,6 +340,7 @@ export class Engine {
       }),
     );
     try {
+      await this.consumeConnect(signal);
       await this.settingsSync(signal);
       const settings = await store.settings();
       if (await this.d.access("mv")) {
@@ -932,114 +926,67 @@ export class Engine {
   }
 
   /**
-   * ConnectKfc records a keyforge.cards connect, the latest one, and runs it.
-   * A running sync reads the settings once at its start and must not see
-   * them change, so the connect waits for it and the sync runs again. The
-   * marker is in the storage, so a stopped worker finds it.
+   * ConnectKfc records a keyforge.cards connect, the latest one, and asks for
+   * a sync, which is the only code that runs it: a sync reads the settings
+   * once at its start, so a connect that comes during a sync waits for the
+   * next one. The marker is in the storage, so a stopped worker finds it.
    */
   async connectKfc(known: boolean, account: string): Promise<void> {
     // A second click on the same account sees an account that exists: the
     // first click knew better. A click on another account replaces the marker.
     const old = await this.marker();
+    const same = old?.account === account;
     await this.d.store.setMeta(connectKey, {
-      known: old?.account === account ? old.known : known,
+      known: same ? old.known : known,
       account,
-      id: `${this.d.now()}-${++this.connects}`,
+      // The same account keeps its id: a sync that runs the connect clears it.
+      id: same ? old.id : `${this.d.now()}-${++this.connects}`,
     });
-    if (!this.busy()) {
-      await this.recoverConnect().catch(() => {});
-      return;
+    // A sync that already waits for the marker (running or queued) uses it.
+    if (old === undefined || !this.busy()) {
+      this.again("signin");
     }
-    const epoch = this.epoch;
-    if (this.deferred?.epoch === epoch) {
-      return;
+  }
+
+  /** AfterRestart asks for the sync that a connect still needs, unless a cancel ended it. */
+  async afterRestart(): Promise<void> {
+    const m = await this.marker();
+    if (m !== undefined && m.noSync !== true) {
+      this.again("signin");
     }
-    const mine: { epoch: number; done: Promise<void> } = {
-      epoch,
-      done: (async () => {
-        while (this.busy()) {
-          await this.wait().catch(() => {});
-        }
-        if (this.epoch === epoch && (await this.recoverConnect().catch(() => false))) {
-          this.again("signin");
-        }
-      })()
-        .catch(() => {})
-        .finally(() => {
-          if (this.deferred === mine) {
-            this.deferred = null;
-          }
-        }),
-    };
-    this.deferred = mine;
   }
 
   /**
-   * RecoverConnect runs the connect that the marker holds, and clears the
-   * marker whatever the result: a failed connect forces nothing later. A
-   * cancel of the signal keeps the marker, to run at the next start. Every
-   * caller gets the same run. It tells whether a sync should follow.
+   * ConsumeConnect runs the connect of the marker at the start of a sync,
+   * with the signal of the sync, and clears the marker whatever the result:
+   * a failed connect forces nothing later. A cancel keeps the marker.
    */
-  recoverConnect(signal?: AbortSignal): Promise<boolean> {
-    if (this.recovery !== null) {
-      return this.recovery.done;
-    }
-    const ctrl = new AbortController();
-    const mine: { done: Promise<boolean>; ctrl: AbortController } = {
-      ctrl,
-      done: this.runConnect(ctrl, signal).finally(() => {
-        if (this.recovery === mine) {
-          this.recovery = null;
-        }
-      }),
-    };
-    this.recovery = mine;
-    return mine.done;
-  }
-
-  private async runConnect(ctrl: AbortController, signal?: AbortSignal): Promise<boolean> {
+  private async consumeConnect(signal: AbortSignal): Promise<void> {
     const m = await this.marker();
     if (m === undefined) {
-      return false;
+      return;
     }
-    const sig = signal === undefined ? ctrl.signal : AbortSignal.any([ctrl.signal, signal]);
-    let keep = false;
     try {
-      await this.connectedKfc(m.known, sig);
-    } catch {
-      keep = sig.aborted && !ctrl.signal.aborted;
-      if (!sig.aborted) {
-        this.d.log("keyforge.cards connect failed", {
-          site: "kfc",
-          step: "settings",
-          level: "warn",
-        });
+      await this.connectedKfc(m.known, signal);
+    } catch (e) {
+      if (signal.aborted) {
+        throw e;
       }
+      this.say("keyforge.cards connect failed", { site: "kfc", step: "settings", level: "warn" });
     }
-    const now = await this.marker();
-    if (now?.id === m.id && !keep) {
+    if ((await this.marker())?.id === m.id) {
       await this.d.store.removeMeta(connectKey);
     }
-    return !ctrl.signal.aborted && now?.id === m.id && now.noSync !== true && !keep;
   }
 
   /**
-   * DropConnect is for a cancel (full false), which keeps the connect but
-   * not the sync after it, and for a reset or a removed account (full true),
-   * which end the connect. With settle, it returns when the connect has
-   * ended: a reset needs that before it clears the store.
+   * DropConnect is for a cancel (full false), after which the connect still
+   * runs at the next sync but no sync starts for it after a restart, and for
+   * a reset or a removed account (full true), which end the connect.
    */
-  async dropConnect(full: boolean, settle = false): Promise<void> {
+  async dropConnect(full: boolean): Promise<void> {
     if (full) {
-      this.epoch++;
       await this.d.store.removeMeta(connectKey);
-      const r = this.recovery;
-      this.recovery = null;
-      r?.ctrl.abort(new Error("Dropped"));
-      if (settle) {
-        await r?.done.catch(() => {});
-        await this.deferred?.done;
-      }
       return;
     }
     const m = await this.marker();

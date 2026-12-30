@@ -367,12 +367,13 @@ describe("connecting keyforge.cards", () => {
   });
 });
 
-describe("a keyforge.cards connect during a sync", () => {
+describe("the keyforge.cards connect", () => {
   const tick = () => new Promise<void>((r) => setTimeout(r, 20));
-  const pending = async () => {
+  const off = { ...defaults(), targets: { dok: false, tco: false, kfc: false } };
+  const marker = { known: false, account: "k1", id: "1" };
+  const setup = async (remote: Settings | null = null, status = 200) => {
     const r = rig();
-    // A migrated install: the old default "off" is stored, nothing was saved.
-    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.setSettings(off);
     await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
     await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
     mvDecks(r.net, "u1", () => deckIds(2));
@@ -380,25 +381,29 @@ describe("a keyforge.cards connect during a sync", () => {
     r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
       json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
     }));
-    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
-      json: { settings: null },
-    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () =>
+      status === 200 ? { json: { settings: remote } } : { status, json: {} },
+    );
     r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
     r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
+    return r;
+  };
+  /** Hold makes every call wait, so a test can act while a sync is inside it. */
+  const hold = (r: ReturnType<typeof rig>) => {
     let release = () => {};
     r.net.hold = new Promise<void>((res) => (release = res));
-    expect(r.engine.start("button")).toBe(true);
-    await tick();
-    return {
-      r,
-      release: () => {
-        r.net.hold = null;
-        release();
-      },
+    return () => {
+      r.net.hold = null;
+      release();
     };
   };
-  /** The flips that reached keyforge.cards: the distinct times of settings with the copy on. */
-  const flips = (r: ReturnType<typeof rig>) =>
+  const settle = async (r: ReturnType<typeof rig>) => {
+    for (let n = 0; n < 5; n++) {
+      await tick();
+      await r.engine.wait();
+    }
+  };
+  const flipTimes = (r: ReturnType<typeof rig>) =>
     new Set(
       r.net.calls
         .filter((c) => c.method === "PUT")
@@ -406,195 +411,132 @@ describe("a keyforge.cards connect during a sync", () => {
         .filter((x) => x.targets.kfc)
         .map((x) => x.updatedAt),
     ).size;
-  const starts = (r: ReturnType<typeof rig>) =>
+  const syncs = (r: ReturnType<typeof rig>) =>
     r.net.calls.filter((c) => c.method === "GET" && /\/decks\/\?page=/.test(c.url)).length;
 
-  it("waits for the sync, turns the copy on, and syncs again", async () => {
-    const { r, release } = await pending();
+  it("turns the copy on in one sync for a double connect while idle", async () => {
+    const r = await setup();
+    const release = hold(r);
     await r.engine.connectKfc(false, "k1");
+    await tick();
+    expect(r.engine.busy()).toBe(true);
+    await r.engine.connectKfc(true, "k1");
+    release();
+    await settle(r);
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(await r.engine.connectPending()).toBe(false);
+    expect(flipTimes(r)).toBe(1);
+    expect(syncs(r)).toBe(1);
+  });
+
+  it("turns the copy on at the next sync when the connect comes during a sync", async () => {
+    const r = await setup();
+    const release = hold(r);
+    expect(r.engine.start("button")).toBe(true);
+    await tick();
+    await r.engine.connectKfc(false, "k1");
+    expect(await r.engine.connectPending()).toBe(true);
+    release();
+    await settle(r);
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(await r.engine.connectPending()).toBe(false);
+    expect(syncs(r)).toBe(2);
+  });
+
+  it("keeps the marker on a cancel in the connect, and the Sync button still works", async () => {
+    const r = await setup();
+    const release = hold(r);
+    await r.engine.connectKfc(false, "k1");
+    await tick();
+    await r.engine.dropConnect(false);
+    r.engine.cancel();
+    await r.engine.wait();
+    expect(r.engine.busy()).toBe(false);
     expect(await r.engine.connectPending()).toBe(true);
     expect((await r.store.settings()).targets.kfc).toBe(false);
     release();
-    await tick();
-    await r.engine.wait();
-    await tick();
-    await r.engine.wait();
+    expect(r.engine.start("button")).toBe(true);
+    await settle(r);
     expect((await r.store.settings()).targets.kfc).toBe(true);
     expect(await r.engine.connectPending()).toBe(false);
-    expect(r.net.count("POST", /\/api\/amasser\/mine$/)).toBe(1);
-  });
-
-  it("makes one flip and one sync for a double connect", async () => {
-    const { r, release } = await pending();
-    await r.engine.connectKfc(false, "k1");
-    await r.engine.connectKfc(true, "k1");
-    release();
-    await tick();
-    await r.engine.wait();
-    await tick();
-    await r.engine.wait();
-    expect((await r.store.settings()).targets.kfc).toBe(true);
-    expect(flips(r)).toBe(1);
-    expect(starts(r)).toBe(2);
-  });
-
-  it("keeps the connect when a wait rejects", async () => {
-    const { r, release } = await pending();
-    const wait = r.engine.wait.bind(r.engine);
-    let first = true;
-    r.engine.wait = () => {
-      if (first) {
-        first = false;
-        return Promise.reject(new Error("x"));
-      }
-      return wait();
-    };
-    await r.engine.connectKfc(false, "k1");
-    release();
-    await tick();
-    await wait();
-    await tick();
-    await wait();
-    expect((await r.store.settings()).targets.kfc).toBe(true);
-  });
-
-  it("does not start a sync after a cancel, but still turns the copy on", async () => {
-    const { r, release } = await pending();
-    await r.engine.connectKfc(false, "k1");
-    await r.engine.dropConnect(false);
-    r.engine.cancel();
-    release();
-    await tick();
-    await r.engine.wait();
-    await tick();
-    expect((await r.store.settings()).targets.kfc).toBe(true);
-    expect(starts(r)).toBe(1);
-    expect(r.engine.busy()).toBe(false);
-  });
-});
-
-describe("the recovery of a keyforge.cards connect", () => {
-  const tick = () => new Promise<void>((r) => setTimeout(r, 20));
-  const off = { ...defaults(), targets: { dok: false, tco: false, kfc: false } };
-  const setup = async (remote: Settings | null = null, status = 200) => {
-    const r = rig();
-    await r.store.setSettings(off);
-    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
-    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
-      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
-    }));
-    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () =>
-      status === 200 ? { json: { settings: remote } } : { status, json: {} },
-    );
-    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
-    return r;
-  };
-  const flipped = (r: ReturnType<typeof rig>) =>
-    r.net.calls.some(
-      (c) => c.method === "PUT" && (c.body as { settings: Settings }).settings.targets.kfc,
-    );
-
-  it("finishes a connect from the marker after a restart and asks for a sync", async () => {
-    const r = await setup();
-    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
-    expect(await r.engine.recoverConnect()).toBe(true);
-    expect((await r.store.settings()).targets.kfc).toBe(true);
-    expect(await r.engine.connectPending()).toBe(false);
-  });
-
-  it("asks for no sync after a cancel, and still turns the copy on", async () => {
-    const r = await setup();
-    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
-    await r.engine.dropConnect(false);
-    expect(await r.engine.recoverConnect()).toBe(false);
-    expect((await r.store.settings()).targets.kfc).toBe(true);
   });
 
   it("clears the marker when kf.c fails, and forces nothing afterwards", async () => {
     const r = await setup(null, 500);
-    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
-    await r.engine.recoverConnect();
+    await r.store.setMeta("connect.pending", marker);
+    await run(r);
     expect(await r.engine.connectPending()).toBe(false);
-    const page = await r.engine.keepConnect(off);
-    expect(page.targets.kfc).toBe(false);
+    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
     expect((await r.store.settings()).targets.kfc).toBe(false);
   });
 
-  it("forces the copy only for a new account with no saved settings", async () => {
+  it("does nothing after a reset in the middle of the connect", async () => {
     const r = await setup();
-    const marker = (known: boolean) =>
-      r.store.setMeta("connect.pending", { known, account: "k1", id: "1" });
-    await marker(false);
-    const forced = await r.engine.keepConnect({ ...off, updatedAt: 50 });
-    expect(forced.targets.kfc).toBe(true);
-    expect(forced.updatedAt).toBe(0);
-    await marker(true);
-    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
-    await marker(false);
-    await r.store.setSettings({ ...off, updatedAt: 9 });
-    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
-  });
-
-  it("keeps the saved off of an account that holds settings", async () => {
-    const remote = { ...off, updatedAt: 99 };
-    const r = await setup(remote);
-    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
-    await r.engine.recoverConnect();
-    expect((await r.store.settings()).targets.kfc).toBe(false);
-    expect(flipped(r)).toBe(false);
-  });
-
-  it("gives two callers the same run", async () => {
-    const r = await setup();
-    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
-    const [a, b] = await Promise.all([r.engine.recoverConnect(), r.engine.recoverConnect()]);
-    expect([a, b]).toEqual([true, true]);
-    expect((await r.store.settings()).targets.kfc).toBe(true);
-  });
-
-  it("does nothing after a reset that comes while the connect reads the account", async () => {
-    const r = await setup();
-    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
-    let release = () => {};
-    r.net.hold = new Promise<void>((res) => (release = res));
-    const run = r.engine.recoverConnect();
+    const release = hold(r);
+    await r.engine.connectKfc(false, "k1");
     await tick();
-    const drop = r.engine.dropConnect(true, true);
-    r.net.hold = null;
+    r.engine.cancel();
+    await r.engine.dropConnect(true);
+    await r.engine.wait();
     release();
-    await drop;
-    await run.catch(() => {});
     await r.store.clear();
-    await tick();
-    expect(flipped(r)).toBe(false);
+    await settle(r);
+    expect(flipTimes(r)).toBe(0);
+    expect(await r.engine.connectPending()).toBe(false);
+    expect(r.engine.busy()).toBe(false);
     expect((await r.store.settings()).updatedAt).toBe(0);
+  });
+
+  it("starts a sync from the marker after a restart, unless a cancel ended it", async () => {
+    const r = await setup();
+    await r.store.setMeta("connect.pending", { ...marker, noSync: true });
+    await r.engine.afterRestart();
+    expect(r.engine.busy()).toBe(false);
+    await r.store.setMeta("connect.pending", marker);
+    await r.engine.afterRestart();
+    expect(r.engine.busy()).toBe(true);
+    await settle(r);
+    expect((await r.store.settings()).targets.kfc).toBe(true);
     expect(await r.engine.connectPending()).toBe(false);
   });
 
   it("gives the flip to the new account after a switch during a sync", async () => {
     const r = await setup();
-    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
-    mvDecks(r.net, "u1", () => deckIds(1));
-    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
-    r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
-    let release = () => {};
-    r.net.hold = new Promise<void>((res) => (release = res));
+    const release = hold(r);
     expect(r.engine.start("button")).toBe(true);
     await tick();
-    // An existing account A connects, then a new account B replaces it.
     await r.engine.connectKfc(true, "k1");
     await r.engine.dropConnect(true);
     await r.store.removeAccount("kfc", "k1");
     await r.store.putAccount(account({ site: "kfc", id: "k2", token: "refresh2" }));
     await r.engine.connectKfc(false, "k2");
-    r.net.hold = null;
     release();
-    await tick();
-    await r.engine.wait();
-    await tick();
-    await r.engine.wait();
+    await settle(r);
     expect((await r.store.settings()).targets.kfc).toBe(true);
     expect(await r.engine.connectPending()).toBe(false);
+  });
+
+  it("forces the copy only for a new account with no saved settings", async () => {
+    const r = await setup();
+    const put = (known: boolean) =>
+      r.store.setMeta("connect.pending", { known, account: "k1", id: "1" });
+    await put(false);
+    const forced = await r.engine.keepConnect({ ...off, updatedAt: 50 });
+    expect(forced.targets.kfc).toBe(true);
+    expect(forced.updatedAt).toBe(0);
+    await put(true);
+    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
+    await put(false);
+    await r.store.setSettings({ ...off, updatedAt: 9 });
+    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
+  });
+
+  it("keeps the saved off of an account that holds settings", async () => {
+    const r = await setup({ ...off, updatedAt: 99 });
+    await r.store.setMeta("connect.pending", marker);
+    await run(r);
+    expect((await r.store.settings()).targets.kfc).toBe(false);
+    expect(flipTimes(r)).toBe(0);
   });
 });
 
