@@ -45,8 +45,11 @@ export const siteOf = (url: string): Site | undefined => {
   }
 };
 
+/** CodePart is a deck code or a clone code in a URL path: it goes only to MV. */
+export const codePart = /^(?:C-)?[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}$/i;
+
 const idPart =
-  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+|[0-9a-f]{24,})$/i;
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+|[0-9a-f]{24,}|(?:C-)?[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5})$/i;
 
 /**
  * Route returns the host and the path of a URL with each ID as :id, so

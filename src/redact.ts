@@ -14,6 +14,7 @@ const opaque = (m: string): string =>
 export const redact = (text: string): string =>
   text
     .replace(/Bearer\s+\S+/gi, "Bearer [hidden]")
+    .replace(/\b(?:C-)?[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}\b/gi, "[code]")
     .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "[hidden]")
     .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, "$1?[hidden]")
     .replace(

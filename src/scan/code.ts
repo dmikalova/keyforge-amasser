@@ -1,7 +1,8 @@
 /** The scan code parser and the code hash (ADR 0001). A code never leaves the device. */
 
-const codeRe = /\b([A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5})\b/;
-const deckRe = /\/deck-details\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const codeRe = /(?<![A-Z0-9-])((?:C-)?)([A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5})(?![A-Z0-9-])/;
+const deckRe =
+  /\/(?:deck-details|decks)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 
 export type Scan =
   | { kind: "code"; code: string }
@@ -24,9 +25,9 @@ export const parseScan = (text: string): Scan => {
   if (m === null) {
     return { kind: "unknown" };
   }
-  const code = m[1] ?? "";
+  const code = m[2] ?? "";
   // A clone code has "C-" directly before the code.
-  return u.slice(0, m.index).endsWith("C-") ? { kind: "clone", code } : { kind: "code", code };
+  return m[1] === "" ? { kind: "code", code } : { kind: "clone", code };
 };
 
 /** CodeHash is hex(sha256("amasser-code-v1:" + code)). The code is uppercase. */

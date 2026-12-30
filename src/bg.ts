@@ -1,7 +1,7 @@
 import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
 import { type Fetch, sleep } from "./http.ts";
-import { type LogFields, route, siteOf } from "./log.ts";
+import { codePart, type LogFields, route, siteOf } from "./log.ts";
 import { buildReport, type ErrorReport } from "./report.ts";
 import { dokBase } from "./sites/dok.ts";
 import { normalize } from "./settings.ts";
@@ -59,7 +59,13 @@ let runOf = (): number => 0;
 const path = (url: string): string => {
   try {
     const u = new URL(url);
-    return u.host + u.pathname;
+    return (
+      u.host +
+      u.pathname
+        .split("/")
+        .map((p) => (codePart.test(p) ? ":code" : p))
+        .join("/")
+    );
   } catch {
     return "?";
   }

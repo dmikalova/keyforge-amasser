@@ -275,3 +275,65 @@ describe("nextSlot", () => {
     expect(slot(nextSlot(boxes, used(...b, "D100", "D101", "D102"), "fillGaps"))).toBe("D200");
   });
 });
+
+describe("review fixes", () => {
+  it("does not read a wrong code or clone from a longer token", () => {
+    for (const t of ["SPEC-34XG8-7RFV6-H47MM", "XC-JG489-VXR3Q-RG8H6", "ABCDE-34XG8-7RFV6-H47MM"]) {
+      expect(parseScan(t)).toEqual({ kind: "unknown" });
+    }
+    expect(
+      parseScan("https://decksofkeyforge.com/decks/8E1F2A3B-0000-4000-8000-123456789ABC"),
+    ).toEqual({
+      kind: "deck",
+      deckId: "8e1f2a3b-0000-4000-8000-123456789abc",
+    });
+  });
+
+  it("keeps a deck code out of the log", async () => {
+    const { route } = await import("../src/log.ts");
+    const { redact } = await import("../src/redact.ts");
+    const url = `https://www.keyforgegame.com/api/decks/codes/${code}/`;
+    expect(route(url)).toBe("www.keyforgegame.com/api/decks/codes/:id/");
+    expect(redact(`GET www.keyforgegame.com/api/decks/codes/${code}/ failed`)).not.toContain(code);
+    expect(redact(`clone C-${code}`)).not.toContain(code);
+  });
+
+  it("rejects boxes whose slot names collide, and a huge capacity", () => {
+    expect(parseLayout("B1 1000\nB10 100").errors?.map((e) => e.line)).toEqual([2]);
+    expect(parseLayout("B10 100\nB1 1000").errors?.map((e) => e.line)).toEqual([2]);
+    expect(parseLayout("B1 100\nB10 100").errors).toBeUndefined();
+    expect(parseLayout("A1 1000000000").errors?.[0]?.line).toBe(1);
+  });
+
+  const boxes = parseLayout("A1-A2 60 reserved\nB1-B2 100\nE1 100").boxes as Box[];
+  const slot = (p: Pick): string => ("slot" in p ? p.slot : `error: ${p.error}`);
+  const all = (box: string, n: number, w = 2) =>
+    Array.from({ length: n }, (_, i) => `${box}${String(i).padStart(w, "0")}`);
+
+  it("appends after the highest slot, not into a gap, when last is not in the fill order", () => {
+    const used = new Set([...all("B1", 100), ...all("B2", 51)]);
+    used.delete("B105");
+    expect(slot(nextSlot(boxes, { used, last: "A100" }, "append"))).toBe("B251");
+    expect(slot(nextSlot(boxes, { used, last: "Shelf 3" }, "append"))).toBe("B251");
+    expect(slot(nextSlot(boxes, { used, last: "B250" }, "append"))).toBe("B251");
+    expect(slot(nextSlot(boxes, { used, last: null }, "append"))).toBe("B251");
+  });
+
+  it("makes the new box from the last box of the fill order", () => {
+    const l = parseLayout("B1-B2 100\nA1 60 reserved").boxes as Box[];
+    const used = new Set([...all("B1", 100), ...all("B2", 100)]);
+    const p = nextSlot(l, { used, last: "B299" }, "append");
+    expect(slot(p)).toBe("B300");
+    expect("box" in p && p.box.id).toBe("B3");
+    const l2 = parseLayout("A2 60 reserved\nB1 100\nA1 60").boxes as Box[];
+    const full = new Set([...all("B1", 100), ...all("A1", 60)]);
+    expect(slot(nextSlot(l2, { used: full, last: "A159" }, "append"))).toBe("A300");
+  });
+
+  it("errors when every box is reserved", () => {
+    const l = parseLayout("A1 5 reserved").boxes as Box[];
+    expect(slot(nextSlot(l, { used: new Set(), last: null }, "append"))).toBe(
+      "error: the layout has no box for the automatic fill",
+    );
+  });
+});
