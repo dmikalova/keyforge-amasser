@@ -32,6 +32,10 @@ export interface ScanItem {
   id: string;
   /** The first 8 characters of the hash, to tell the decks apart on the screen. */
   hash: string;
+  /** The key of the copy of this scan: CLONE_LINK takes it. Empty for a scan that failed to parse. */
+  copyId: string;
+  /** True for a clone code (C-...). The page asks to link a clone only when this is true. */
+  clone: boolean;
   status: ItemStatus;
   slot: string | null;
   deckId: string | null;
@@ -306,6 +310,8 @@ export class ScanQueue {
     const item: ScanItem = {
       id: String(++this.state.seq),
       hash: "",
+      copyId: "",
+      clone: false,
       status: "queued",
       slot: null,
       deckId: null,
@@ -340,6 +346,8 @@ export class ScanQueue {
       entry.clone = p.kind === "clone";
       entry.copyId = hash;
     }
+    item.copyId = entry.copyId;
+    item.clone = entry.clone;
     await this.place(entry, hash);
     this.entries.push(entry);
     this.prune();
@@ -372,6 +380,7 @@ export class ScanQueue {
       copy.hash ??= hash;
     }
     e.copyId = copy.copyId;
+    e.item.copyId = copy.copyId;
     if (copy.slot !== null && (e.opts.mode === "add" || !e.opts.fileAway)) {
       e.item.slot = copy.slot;
       e.item.message = `Already filed at ${copy.slot}`;

@@ -674,3 +674,19 @@ describe("Kfc.copies paging", () => {
     expect(got[1]?.history).toEqual([]);
   });
 });
+
+describe("scan item clone fields", () => {
+  it("tells a clone and gives its copy ID, and a junk scan has neither", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    const clone = await q.scan(`C-${codeN(1)}`, add);
+    const deck = await q.scan(codeN(2), add);
+    const junk = await q.scan("nonsense", add);
+    expect([clone.clone, deck.clone, junk.clone]).toEqual([true, false, false]);
+    expect(clone.copyId).toBe(await codeHash(codeN(1)));
+    expect(junk.copyId).toBe("");
+    await q.idle();
+    const unlinked = q.allCopies().find((c) => c.clone);
+    expect(unlinked?.copyId).toBe(clone.copyId);
+  });
+});
