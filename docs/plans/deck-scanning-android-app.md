@@ -108,9 +108,13 @@ Code module (`src/scan/code.ts`): `parseScan(text)` returns
 `{ kind: "code", code } | { kind: "clone", code } | { kind: "deck", deckId }
 | { kind: "unknown" }`, and `codeHash(code)` with WebCrypto.
 
-Layout module (`src/scan/layout.ts`): `parseLayout(text)` returns boxes or
-line errors; `nextSlot(layout, filled, mode)` with mode `append`,
-`fillGaps` or `{ reserved: box }`.
+Layout module (`src/scan/layout.ts`): the structured layout of ADR 0002
+(amendment 2026-12-30, JSON `v: 2`: groups with prefix, primary, secondary,
+suffix, capacity, per-box capacity and blocked ranges). `parseLayout(text)`
+reads the old text or the JSON and returns boxes or line errors;
+`textToLayout(text)` converts the old text to the JSON form;
+`nextSlot(layout, filled, mode)` with mode `append`, `fillGaps` or
+`{ reserved: box }`; `filled.taken` holds the taken position ranges of each box.
 
 Engine contract (`src/engine/api.ts`), the same on desktop and in the app:
 
@@ -304,10 +308,12 @@ Acceptance:
 
 ### 7. keyforge.cards — Add the box layout setting with a live preview
 
-- A layout text field on amasser.keyforge.cards/settings with a live
-  preview of the boxes and slot ranges, and line errors. The parser is the
-  same rules as task 2 (a small JS port in `js/amasser.js`, with the
-  ADR 0002 example as a shared test case).
+- A structured layout editor on amasser.keyforge.cards/settings (rows with
+  prefix, primary, secondary, suffix, leading zeros, capacity, per-box
+  capacity and blocked ranges) with a live preview of the boxes and slot
+  ranges, and errors. It stores the JSON `v: 2` of ADR 0002. The rules are
+  the ones of task 2 (a small JS port in `js/amasser.js`, with the user's
+  layout as a shared test case). An old text layout is shown converted.
 
 Acceptance:
 

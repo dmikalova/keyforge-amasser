@@ -121,3 +121,86 @@ numbers and capacities.
   keyforge-decks.
 - The layout lives in the Amasser settings, not in keyforge-decks. The
   extension, the app and the scan page read it from there.
+
+## Amendment 2026-12-30: the structured layout (version 2)
+
+The text layout above is hard to read and cannot say that one box holds
+60 decks while its neighbours hold 100, that a range of positions is
+blocked, or that a label has a prefix. Replace it with a structured layout.
+The text format stays readable: Amasser converts it to the structured form.
+
+### Slot names
+
+A slot is `prefix + primary + secondary + position + suffix`.
+
+- `prefix` and `suffix` are optional, 0 to 8 characters of `A-Z 0-9 . _ -`.
+- `primary` is an index that counts up: letters (`A`..`E`) or numbers
+  (`1`..`9`), with an optional minimum width ("leading zeros").
+- `secondary` is an optional number index (`1`..`6`), with an optional
+  minimum width. `A` and `1` make the box `A1`; `07` with width 2 makes `A07`.
+- `position` starts at 0, with leading zeros to the width of
+  `capacity - 1` and at least 2 digits (the rule of the text format). Box
+  `A1` with capacity 60 has the slots `A100` to `A159`. A box with capacity
+  100 has `A200` to `A299`.
+- A box ID is `prefix + primary + secondary + suffix`: `A1`, `X-B3`.
+  A slot of the box is its ID with the position before the suffix.
+- A box is one primary and one secondary of a group. A group makes every
+  primary with every secondary (`A..B` with `1..2` makes A1, A2, B1, B2).
+
+### The JSON
+
+The layout is stored as one JSON text in the Amasser scan settings, and
+syncs to kf.c with them. It has a version (`v`: 2) so that a later change
+can read an old one.
+
+```json
+{
+  "v": 2,
+  "groups": [
+    {
+      "prefix": "",
+      "primary": { "kind": "letters", "from": "A", "to": "A" },
+      "secondary": { "from": 1, "to": 2, "leadingZeros": 0 },
+      "suffix": "",
+      "capacity": 100,
+      "perBox": { "A1": 60 },
+      "reserved": false
+    }
+  ],
+  "blocked": [{ "box": "A2", "from": 90, "to": 99 }]
+}
+```
+
+- `primary`: `{kind: "letters", from, to}` (1 to 8 capital letters, the same
+  length on both ends; `A`..`E`, `AA`..`AZ`) or
+  `{kind: "numbers", from, to, leadingZeros?}`.
+- `secondary`: optional `{from, to, leadingZeros?}`. `leadingZeros` is the
+  minimum width, 0 or missing for none.
+- `capacity`: the decks of a box, 1 to 10 000.
+- `perBox`: optional `{boxId: capacity}`. The capacity of one box differs
+  from the group (sleeved decks take more room).
+- `reserved`: the group is not in the automatic fill (as the text flag).
+- `blocked`: positions that Amasser never gives: `{box, from, to}`, both
+  ends included.
+- Limits: at most 1000 boxes, 200 groups, 1000 `perBox` and 1000 `blocked`
+  entries. No two boxes may have the same slot name (`B1` with capacity
+  1000 and `B10` with capacity 100 both have `B1050`).
+
+### Old text
+
+The text format keeps working. Each line becomes a group: the letters are a
+one-letter-range primary (`AB` is a primary `AB`), the number range is the
+secondary, the capacity and the `reserved` flag are the group's. `A1-A2 60
+reserved` becomes a group `A`, `1..2`, capacity 60, reserved. The result is
+the same boxes and the same slots as before. An Amasser setting that holds
+text is read as text, and one that holds JSON with `"v": 2` as the structure.
+
+### Taken slots
+
+kf.c keeps the taken positions of each box as sorted ranges
+(`{"A1": [[0, 14], [16, 59]]}`) and changes them when a copy is written.
+A slot that a trade frees is removed from its range. The picker takes this
+map as an input (`taken`), next to the set of slots that the device knows.
+In append mode (the default) the picker goes on after the last slot it
+filled and ignores gaps. In fill-gaps mode it takes the lowest free
+position, and skips blocked positions in both modes.
