@@ -12,7 +12,7 @@ import { AuthError } from "../http.ts";
 import { MvRateLimit, type RegisterResult } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import { codeHash, parseScan } from "./code.ts";
-import { type Box, nextSlot, parseLayout, type Pick } from "./layout.ts";
+import { type Box, nextSlot, parseLayout, type Pick, splitSlot, type Taken } from "./layout.ts";
 
 /** The MV pace: one call each 5 s, doubled on a 429 up to 2 min. */
 export const mvPace = { base: 5_000, max: 120_000, tries429: 8 } as const;
@@ -80,6 +80,9 @@ export interface Copy {
   history: HistoryRow[];
   /** True while kf.c has not got the last change. */
   dirty: boolean;
+  /** The box and the position of the slot in the layout, for the taken ranges of kf.c. */
+  box?: string | null;
+  pos?: number | null;
 }
 
 /** The part of the MV client that the queue uses. */
@@ -96,6 +99,8 @@ export interface KfcScan {
   copies(): Promise<Copy[]>;
   saveCopy(c: Copy): Promise<void>;
   deleteCopy(copyId: string): Promise<void>;
+  /** The taken positions of each box that kf.c keeps, or null if it has none. */
+  taken(): Promise<Taken | null>;
 }
 
 export interface ScanDeps {
@@ -153,6 +158,11 @@ const isMvAuth = (e: AuthError): boolean => e.url.includes("keyforgegame.com");
 export class ScanQueue {
   private entries: Entry[] = [];
   private copies = new Map<string, Copy>();
+  /** The taken ranges of kf.c, the last that were read, and whether to read them again. */
+  private taken: Taken | null = null;
+  private takenStale = true;
+  /** The last layout text and its boxes, so that a push does not parse it again. */
+  private parsed: { text: string; boxes: Box[] | null } | null = null;
   private state: State = idle();
   private loop: Promise<void> | null = null;
   private readonly listeners = new Set<(s: QueueStatus) => void>();
@@ -281,6 +291,7 @@ export class ScanQueue {
   private async drop(gone: Copy, stays: Copy): Promise<void> {
     this.copies.delete(gone.copyId);
     this.state.deleted.push(gone.copyId);
+    this.takenStale = true;
     for (const x of this.entries) {
       if (x.copyId === gone.copyId) {
         x.copyId = stays.copyId;
@@ -427,9 +438,14 @@ export class ScanQueue {
     }
     const boxes: Box[] = layout.boxes;
     const reserved = e.opts.reservedBox ?? "";
+    // A refile frees the slot that the copy had: kf.c moves it on the next write.
+    if (copy.slot !== null) {
+      this.takenStale = true;
+    }
+    const taken = await this.takenRanges();
     const pick: Pick = nextSlot(
       boxes,
-      { used, last: this.state.lastSlot },
+      { used, last: this.state.lastSlot, ...(taken === null ? {} : { taken }) },
       reserved !== "" ? { reserved } : s.fillGaps ? "fillGaps" : "append",
     );
     if ("error" in pick) {
@@ -443,6 +459,24 @@ export class ScanQueue {
       this.state.banner = `Started new box ${pick.box.id}`;
     }
     return pick.slot;
+  }
+
+  /**
+   * TakenRanges returns the taken ranges of kf.c. It reads them again when a
+   * run starts, after a copy is deleted or refiled, and after a sync. A
+   * failed read, or a server without the route, gives null: the queue then
+   * uses its own copies, and the scan goes on.
+   */
+  private async takenRanges(): Promise<Taken | null> {
+    if (this.takenStale) {
+      this.takenStale = false;
+      try {
+        this.taken = await this.d.kfc.taken();
+      } catch {
+        this.taken = null;
+      }
+    }
+    return this.taken;
   }
 
   private retryable(e: Entry): boolean {
@@ -547,7 +581,16 @@ export class ScanQueue {
   async sync(): Promise<void> {
     await this.load();
     await this.pushDirty();
-    for (const c of await this.d.kfc.copies()) {
+    this.takenStale = true;
+    const remote = await this.d.kfc.copies();
+    // A copy that kf.c no longer has (deleted there) and that has no change to send is gone.
+    const there = new Set(remote.map((c) => c.copyId));
+    for (const [id, c] of this.copies) {
+      if (!c.dirty && !there.has(id)) {
+        this.copies.delete(id);
+      }
+    }
+    for (const c of remote) {
       const mine = this.copies.get(c.copyId);
       if (this.state.deleted.includes(c.copyId)) {
         continue;
@@ -593,6 +636,7 @@ export class ScanQueue {
   }
 
   private async drain(): Promise<void> {
+    this.takenStale = true;
     for (;;) {
       const e = this.entries.find((x) => x.item.status === "queued");
       if (e === undefined) {
@@ -796,8 +840,28 @@ export class ScanQueue {
     return copy;
   }
 
+  /** Track sets the box and the position of a copy from its slot and the layout. */
+  private async track(copy: Copy): Promise<void> {
+    copy.box = null;
+    copy.pos = null;
+    if (copy.slot === null) {
+      return;
+    }
+    const text = (await this.d.settings()).layout;
+    if (this.parsed?.text !== text) {
+      const l = text.trim() === "" ? null : parseLayout(text);
+      this.parsed = { text, boxes: l?.boxes ?? null };
+    }
+    const at = this.parsed.boxes === null ? null : splitSlot(this.parsed.boxes, copy.slot);
+    if (at !== null) {
+      copy.box = at.box;
+      copy.pos = at.pos;
+    }
+  }
+
   private async push(copy: Copy): Promise<void> {
     try {
+      await this.track(copy);
       await this.d.kfc.saveCopy(copy);
       copy.dirty = false;
     } catch {

@@ -1,5 +1,6 @@
 import { arr, call, type Fetch, HttpError, obj, sleep, str } from "../http.ts";
 import { normalize } from "../settings.ts";
+import type { Taken } from "../scan/layout.ts";
 import type { Copy } from "../scan/queue.ts";
 import type { Settings } from "../types.ts";
 
@@ -31,6 +32,10 @@ export interface KfcDeck {
  */
 /** The most history rows of a copy that kf.c keeps. */
 export const copyHistory = 50;
+
+/** The longest box ID and the highest position that kf.c tracks. */
+const maxBox = 16;
+const maxPos = 99_999;
 
 const parseCopy = (c: unknown): Copy => {
   const o = obj(c);
@@ -226,12 +231,59 @@ export class Kfc {
     return out;
   }
 
-  /** SaveCopy creates or updates a copy. A write appends a history row. */
+  /**
+   * SaveCopy creates or updates a copy. A write appends a history row. The
+   * box and the position go together or not at all: a copy without a slot, a
+   * box ID longer than 16 characters or a position out of range is saved
+   * untracked, so that kf.c releases the position it had.
+   */
   async saveCopy(refresh: string, c: Copy, signal?: AbortSignal): Promise<void> {
-    const { dirty: _dirty, ...body } = c;
+    const { dirty: _dirty, box, pos, ...body } = c;
     // The server keeps the newest rows: send no more than it keeps.
     const history = c.history.slice(-copyHistory);
-    await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, { ...body, history });
+    const tracked =
+      c.slot !== null &&
+      typeof box === "string" &&
+      box !== "" &&
+      box.length <= maxBox &&
+      typeof pos === "number" &&
+      Number.isInteger(pos) &&
+      pos >= 0 &&
+      pos <= maxPos;
+    await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, {
+      ...body,
+      history,
+      ...(tracked ? { box, pos } : {}),
+    });
+  }
+
+  /**
+   * TakenRanges returns the taken positions of each box that kf.c keeps, or
+   * null when the server has no such route yet (404). Other failures throw:
+   * the queue catches them and uses its own copies.
+   */
+  async takenRanges(refresh: string, signal?: AbortSignal): Promise<Taken | null> {
+    let r: unknown;
+    try {
+      r = await this.api(refresh, "GET", "/api/amasser/taken", signal);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) {
+        return null;
+      }
+      throw e;
+    }
+    const out = new Map<string, [number, number][]>();
+    for (const [box, ranges] of Object.entries(obj(obj(r)["boxes"]))) {
+      const list: [number, number][] = [];
+      for (const x of arr(ranges)) {
+        const [lo, hi] = arr(x);
+        if (typeof lo === "number" && typeof hi === "number" && lo >= 0 && hi >= lo) {
+          list.push([lo, hi]);
+        }
+      }
+      out.set(box, list);
+    }
+    return out;
   }
 
   /** DeleteCopy removes a copy that joined another copy of the same deck. */

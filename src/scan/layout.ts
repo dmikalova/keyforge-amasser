@@ -845,3 +845,27 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
     pos = 0;
   }
 };
+
+/**
+ * SplitSlot returns the box ID and the position of a slot, for a box of the
+ * layout or a new box that the fill order would make (E7), or null for a slot
+ * that the layout cannot split (free text, an old label).
+ */
+export const splitSlot = (
+  layout: readonly Box[],
+  slot: string,
+): { box: string; pos: number } | null => {
+  for (const b of layout) {
+    const pos = posOf(b, slot);
+    if (pos !== null) {
+      return { box: b.id, pos };
+    }
+  }
+  if (layout.every((b) => b.reserved)) {
+    return null;
+  }
+  const order = new Order(layout);
+  const at = order.locate(slot);
+  const box = at === null ? null : order.at(at.i);
+  return at === null || box === null ? null : { box: box.id, pos: at.pos };
+};
