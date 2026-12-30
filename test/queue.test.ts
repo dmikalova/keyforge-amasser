@@ -76,7 +76,7 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
         return Promise.resolve();
       },
     });
-  return { make, kv, tokenOk, mvCalls, kfcSeen, known, saved, mined, settings, clock: () => t };
+  return { make, kv, tokenOk, mv, mvCalls, kfcSeen, known, saved, mined, settings, clock: () => t };
 };
 
 const created = (code: string): RegisterResult => ({ kind: "owned", deckId: uuidOf(code) });
@@ -216,7 +216,9 @@ describe("ScanQueue", () => {
 
   it("pauses on a sign-out and goes on after a retry", async () => {
     let out = true;
-    const w = world((c) => (out ? new AuthError(401, "x", null) : created(c)));
+    const w = world((c) =>
+      out ? new AuthError(401, "https://www.keyforgegame.com/api/decks/v2/", null) : created(c),
+    );
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
@@ -280,5 +282,190 @@ describe("Kfc scan routes", () => {
     const put = net.calls.find((c) => c.method === "PUT");
     expect(put?.body).toEqual({ deckId: "d1" });
     expect(put?.auth).toBe("Bearer jwt");
+  });
+});
+
+describe("ScanQueue review fixes", () => {
+  it("retries a deck that MV failed on, with its code kept", async () => {
+    let fail = true;
+    const w = world((c) =>
+      fail ? { kind: "error", status: 503, retryAfterMs: null } : created(c),
+    );
+    const q = w.make();
+    const it1 = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("error");
+    fail = false;
+    await q.retry(it1.id);
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("owned");
+    expect(q.queue()[0]?.slot).toBe("B100");
+    expect(w.mvCalls).toHaveLength(2);
+    expect(JSON.stringify(w.kv.data)).not.toContain(codeN(1));
+  });
+
+  it("does not strand a scan that comes while the loop ends", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.load();
+    // Hold the write that the loop makes when it has nothing left to do.
+    const real = w.kv.set.bind(w.kv);
+    let release: (() => void) | null = null;
+    let held = false;
+    w.kv.set = async (items) => {
+      const list = items["scan.queue"] as { item: { status: string } }[];
+      if (!held && list.every((e) => e.item.status !== "queued")) {
+        held = true;
+        await new Promise<void>((r) => {
+          release = r;
+        });
+      }
+      return real(items);
+    };
+    await q.scan(codeN(1), add);
+    while (!held) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    await q.scan(codeN(2), add); // the loop is still in its last write
+    (release as (() => void) | null)?.();
+    await q.idle();
+    expect(q.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
+  });
+
+  it("gives a slot at once, also without a token", async () => {
+    const w = world((c) => created(c));
+    w.tokenOk.on = false;
+    const q = w.make();
+    const a = await q.scan(codeN(1), add);
+    const b = await q.scan(codeN(2), add);
+    expect([a.slot, b.slot]).toEqual(["B100", "B101"]);
+  });
+
+  it("keeps one slot for a deck that is scanned as a URL and as a code", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    const uuid = uuidOf(codeN(1));
+    await q.scan(
+      `https://www.keyforgegame.com/deck-details/${"8e1f2a3b-0000-4000-8000-123456789abc"}`,
+      add,
+    );
+    await q.idle();
+    // The same deck by its code: MV answers with the same UUID.
+    const w2 = world(() => ({ kind: "owned", deckId: "8e1f2a3b-0000-4000-8000-123456789abc" }));
+    const q2 = w2.make();
+    await q2.scan(
+      "https://www.keyforgegame.com/deck-details/8e1f2a3b-0000-4000-8000-123456789abc",
+      add,
+    );
+    await q2.idle();
+    const second = await q2.scan(codeN(1), add);
+    await q2.idle();
+    const items = q2.queue();
+    expect(items.map((i) => i.slot)).toEqual(["B100", "B100"]);
+    expect(items[1]?.id).toBe(second.id);
+    expect(q2.allCopies().filter((c) => c.slot !== null)).toHaveLength(1);
+    expect(uuid).toBeTruthy();
+  });
+
+  it("sends a copy again that kf.c did not get", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    const real = w.saved.set.bind(w.saved);
+    let down = true;
+    w.saved.set = (k, v) => {
+      if (down) {
+        throw new Error("503");
+      }
+      return real(k, v);
+    };
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(w.saved.size).toBe(0);
+    down = false;
+    await q.sync();
+    expect(w.saved.size).toBe(1);
+  });
+
+  it("does not mark a 409 without a deck ID as owned, and keeps the code to retry", async () => {
+    const w = world(() => owned409);
+    const real = w.mv.deckIdForCode.bind(w.mv);
+    w.mv.deckIdForCode = () => Promise.resolve(null);
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("error");
+    expect(w.mined).toEqual([]);
+    expect(JSON.stringify(w.kv.data["scan.queue"])).toContain(codeN(1));
+    w.mv.deckIdForCode = real;
+    await q.retryAll();
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("owned");
+  });
+
+  it("gives a new slot in Refile also with fill gaps", async () => {
+    const w = world((c) => created(c));
+    w.settings.fillGaps = true;
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const r = await q.scan(codeN(1), { mode: "refile", fileAway: true });
+    expect(r.slot).toBe("B101");
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue().at(-1)?.slot).toBe("B100");
+  });
+
+  it("shows an existing slot also when File away is off", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const again = await q.scan(codeN(1), { mode: "add", fileAway: false });
+    expect(again.slot).toBe("B100");
+  });
+
+  it("tells a kf.c sign-out from an MV sign-out", async () => {
+    const w = world((c) => created(c));
+    w.mined.push = () => {
+      throw new AuthError(401, "https://login.keyforge.cards/api/extension/access", null);
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.status().banner).toBe("Sign in to keyforge.cards again");
+  });
+
+  it("backs off on a 429 of the codes route", async () => {
+    const { MvRateLimit } = await import("../src/sites/mv.ts");
+    const w = world(() => owned409);
+    let n = 0;
+    w.mv.deckIdForCode = () =>
+      ++n <= 2 ? Promise.reject(new MvRateLimit(null)) : Promise.resolve("uuid-x");
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("owned");
+    const gaps = w.mvCalls.slice(1).map((c, i) => c.at - (w.mvCalls[i]?.at ?? 0));
+    // A 429 of the codes route doubles the wait: no MV call comes sooner than 10 s after it.
+    expect(gaps.length).toBeGreaterThan(1);
+    expect(gaps.every((g) => g >= 10_000)).toBe(true);
+  });
+
+  it("does not strand an entry when a write fails, and dismiss removes it", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.load();
+    const real = w.kv.set.bind(w.kv);
+    let broken = false;
+    w.kv.set = (items) => (broken ? Promise.reject(new Error("quota")) : real(items));
+    await q.scan(codeN(1), add);
+    await q.idle();
+    broken = true;
+    await q.scan(codeN(2), add).catch(() => undefined);
+    await q.idle();
+    expect(q.queue().some((i) => i.status === "working")).toBe(false);
+    broken = false;
+    await q.dismiss(q.queue()[0]?.id ?? "");
+    expect(q.queue().length).toBeLessThan(2);
   });
 });

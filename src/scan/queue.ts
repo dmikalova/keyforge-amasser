@@ -9,7 +9,7 @@
  * deck is registered. kf.c gets the hash of a code, never the code.
  */
 import { AuthError } from "../http.ts";
-import type { RegisterResult } from "../sites/mv.ts";
+import { MvRateLimit, type RegisterResult } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import { codeHash, parseScan } from "./code.ts";
 import { type Box, nextSlot, parseLayout, type Pick } from "./layout.ts";
@@ -106,6 +106,8 @@ export interface ScanDeps {
 }
 
 interface Entry {
+  /** The key of the copy of this scan in the local map. */
+  copyId: string;
   item: ScanItem;
   /** The code of a deck to register. Gone when the deck is done. */
   code: string | null;
@@ -126,7 +128,12 @@ interface State {
 
 const key = { queue: "scan.queue", copies: "scan.copies", state: "scan.state" };
 
+/** The queue keeps the last entries that are done; an entry to retry stays. */
+const keepDone = 100;
+
 const idle = (): State => ({ seq: 0, wait: mvPace.base, lastMv: 0, lastSlot: null, banner: "" });
+
+const isMvAuth = (e: AuthError): boolean => e.url.includes("keyforgegame.com");
 
 export class ScanQueue {
   private entries: Entry[] = [];
@@ -137,7 +144,6 @@ export class ScanQueue {
   private loaded: Promise<void> | null = null;
   /** Set when a sign-in or access is missing: the queue waits for a retry. */
   private paused = false;
-
   private readonly d: ScanDeps;
 
   constructor(d: ScanDeps) {
@@ -196,56 +202,183 @@ export class ScanQueue {
     }
   }
 
+  private hasWork(): boolean {
+    return this.entries.some((x) => x.item.status === "queued");
+  }
+
   private kick(): void {
-    if (this.loop === null && !this.paused) {
-      this.loop = this.drain().finally(() => {
-        this.loop = null;
-      });
+    if (this.loop !== null || this.paused) {
+      return;
     }
+    this.loop = this.drain()
+      .catch(() => {
+        // A failed write (a full storage) must not strand an entry as working.
+        for (const e of this.entries) {
+          if (e.item.status === "working") {
+            e.item.status = "queued";
+          }
+        }
+        this.paused = true;
+        this.state.banner = "Amasser could not save the queue. Retry";
+      })
+      .finally(() => {
+        this.loop = null;
+        // A scan that came while the loop ended must not wait for the next action.
+        if (!this.paused && this.hasWork()) {
+          this.kick();
+        }
+      });
+  }
+
+  private find(deckId: string | null, not: string): Copy | undefined {
+    if (deckId === null) {
+      return undefined;
+    }
+    return [...this.copies.values()].find(
+      (c) => c.copyId !== not && !c.clone && c.deckId === deckId && c.slot !== null,
+    );
   }
 
   /**
-   * Scan reads the text of a scan and queues it. A new code is registered in
-   * the background: the item says "queued" until then.
+   * Scan reads the text of a scan, picks its slot now from the local copies
+   * (also when MV or kf.c is not there), and queues the registration. The
+   * item says "queued" until MV answers.
    */
   async scan(text: string, opts: ScanOpts): Promise<ScanItem> {
     await this.load();
     const p = parseScan(text);
     this.state.banner = "";
-    const id = String(++this.state.seq);
     const item: ScanItem = {
-      id,
+      id: String(++this.state.seq),
       hash: "",
       status: "queued",
       slot: null,
       deckId: null,
       message: "",
     };
-    const entry: Entry = { item, code: null, deckId: null, clone: false, opts, tries: 0 };
+    const entry: Entry = {
+      copyId: "",
+      item,
+      code: null,
+      deckId: null,
+      clone: false,
+      opts,
+      tries: 0,
+    };
     if (p.kind === "unknown") {
       item.status = "error";
       item.message = "This is not a deck code";
-    } else if (p.kind === "deck") {
+      this.entries.push(entry);
+      await this.save();
+      return { ...item };
+    }
+    let hash: string | null = null;
+    if (p.kind === "deck") {
       entry.deckId = p.deckId;
+      entry.copyId = `deck:${p.deckId}`;
       item.hash = p.deckId.slice(0, 8);
       item.deckId = p.deckId;
     } else {
-      const h = await codeHash(p.code);
-      item.hash = h.slice(0, 8);
+      hash = await codeHash(p.code);
+      item.hash = hash.slice(0, 8);
       entry.code = p.code;
       entry.clone = p.kind === "clone";
+      entry.copyId = hash;
     }
+    await this.place(entry, hash);
     this.entries.push(entry);
+    this.prune();
     await this.save();
     this.paused = false;
     this.kick();
     return { ...item };
   }
 
+  // Place gives the scan its copy and its slot. A deck that has a slot keeps it
+  // in Add mode. Refile keeps the old slot out of the pick, so the new slot differs.
+  private async place(e: Entry, hash: string | null): Promise<void> {
+    const same = e.clone ? undefined : this.find(e.deckId, e.copyId);
+    let copy = this.copies.get(e.copyId) ?? same;
+    if (copy === undefined) {
+      copy = {
+        copyId: e.copyId,
+        hash,
+        deckId: e.deckId,
+        slot: null,
+        status: e.clone ? "clone" : e.deckId === null ? "pending" : "owned",
+        clone: e.clone,
+        history: [],
+        dirty: false,
+      };
+      this.copies.set(e.copyId, copy);
+    } else if (same !== undefined && copy === same && hash !== null) {
+      copy.hash ??= hash;
+    }
+    e.copyId = copy.copyId;
+    if (copy.slot !== null && (e.opts.mode === "add" || !e.opts.fileAway)) {
+      e.item.slot = copy.slot;
+      e.item.message = `Already filed at ${copy.slot}`;
+      return;
+    }
+    if (!e.opts.fileAway) {
+      return;
+    }
+    const slot = await this.pick(e, copy);
+    if (slot === null) {
+      return;
+    }
+    copy.slot = slot;
+    copy.history.push({ at: this.d.now(), slot, status: copy.status });
+    e.item.slot = slot;
+    copy.dirty = true;
+    await this.push(copy);
+  }
+
+  private async pick(e: Entry, copy: Copy): Promise<string | null> {
+    const s = await this.d.settings();
+    const layout = parseLayout(s.layout);
+    if (layout.boxes === undefined) {
+      e.item.message = `Fix the box layout: ${layout.errors[0]?.message ?? ""}`;
+      return null;
+    }
+    const used = new Set<string>();
+    for (const c of this.copies.values()) {
+      if (c.slot !== null && c !== copy) {
+        used.add(c.slot);
+      }
+    }
+    // Refile must not give the same slot back.
+    if (copy.slot !== null) {
+      used.add(copy.slot);
+    }
+    const boxes: Box[] = layout.boxes;
+    const reserved = e.opts.reservedBox ?? "";
+    const pick: Pick = nextSlot(
+      boxes,
+      { used, last: this.state.lastSlot },
+      reserved !== "" ? { reserved } : s.fillGaps ? "fillGaps" : "append",
+    );
+    if ("error" in pick) {
+      e.item.message = pick.error;
+      return null;
+    }
+    if (reserved === "") {
+      this.state.lastSlot = pick.slot;
+    }
+    if (pick.newBox) {
+      this.state.banner = `Started new box ${pick.box.id}`;
+    }
+    return pick.slot;
+  }
+
+  private retryable(e: Entry): boolean {
+    return e.item.status === "error" && e.code !== null;
+  }
+
   async retry(id: string): Promise<void> {
     await this.load();
     const e = this.entries.find((x) => x.item.id === id);
-    if (e !== undefined && e.item.status === "error" && (e.code !== null || e.deckId !== null)) {
+    if (e !== undefined && this.retryable(e)) {
       e.item.status = "queued";
       e.item.message = "";
       e.tries = 0;
@@ -258,7 +391,7 @@ export class ScanQueue {
   async retryAll(): Promise<void> {
     await this.load();
     for (const e of this.entries) {
-      if (e.item.status === "error" && (e.code !== null || e.deckId !== null)) {
+      if (this.retryable(e)) {
         e.item.status = "queued";
         e.item.message = "";
         e.tries = 0;
@@ -267,6 +400,26 @@ export class ScanQueue {
     this.paused = false;
     await this.save();
     this.kick();
+  }
+
+  /** Dismiss removes an entry of the list, and its code with it. */
+  async dismiss(id: string): Promise<void> {
+    await this.load();
+    this.entries = this.entries.filter((e) => e.item.id !== id || e.item.status === "working");
+    await this.save();
+  }
+
+  // Prune drops the oldest finished entries, so that the storage does not grow.
+  private prune(): void {
+    let done = this.entries.filter((e) => e.code === null && e.item.status !== "queued").length;
+    this.entries = this.entries.filter((e) => {
+      const finished = e.code === null && e.item.status !== "queued" && e.item.status !== "working";
+      if (finished && done > keepDone) {
+        done--;
+        return false;
+      }
+      return true;
+    });
   }
 
   /**
@@ -299,25 +452,26 @@ export class ScanQueue {
       throw new Error("The original deck is not known");
     }
     copy.deckId = deckId;
-    copy.dirty = true;
     copy.history.push({ at: this.d.now(), slot: copy.slot, status: copy.status });
     for (const e of this.entries) {
-      if (e.item.hash === copyId.slice(0, 8) && e.clone) {
+      if (e.copyId === copyId) {
         e.item.deckId = deckId;
       }
     }
+    copy.dirty = true;
     await this.push(copy);
     await this.save();
   }
 
-  /** Copies returns the local copies, for the slot picker and the unlinked list. */
+  /** AllCopies returns the local copies, for the slot picker and the unlinked list. */
   allCopies(): Copy[] {
     return [...this.copies.values()].map((c) => structuredClone(c));
   }
 
-  /** Sync loads the copies of the user from kf.c into the local map. */
+  /** Sync sends the copies that kf.c did not get, then loads the copies of the user. */
   async sync(): Promise<void> {
     await this.load();
+    await this.pushDirty();
     for (const c of await this.d.kfc.copies()) {
       const mine = this.copies.get(c.copyId);
       if (mine === undefined || !mine.dirty) {
@@ -325,6 +479,14 @@ export class ScanQueue {
       }
     }
     await this.save();
+  }
+
+  private async pushDirty(): Promise<void> {
+    for (const c of this.copies.values()) {
+      if (c.dirty) {
+        await this.push(c);
+      }
+    }
   }
 
   // The MV call with the pace. One call at a time, so the calls of the loop
@@ -348,13 +510,30 @@ export class ScanQueue {
     for (;;) {
       const e = this.entries.find((x) => x.item.status === "queued");
       if (e === undefined) {
-        this.state.banner = this.state.banner.startsWith("Started") ? this.state.banner : "";
+        await this.pushDirty();
+        if (!this.state.banner.startsWith("Started")) {
+          this.state.banner = "";
+        }
         await this.save();
         return;
       }
       if (!(await this.process(e))) {
         return;
       }
+    }
+  }
+
+  // Slow down after a 429: double the wait up to 2 min, and ask again.
+  private backoff(e: Entry, retryAfterMs: number | null): void {
+    this.state.wait = Math.min(Math.max(this.state.wait * 2, retryAfterMs ?? 0), mvPace.max);
+    this.state.banner = `Master Vault is slow: waiting ${Math.round(this.state.wait / 1000)} s`;
+    // The log line has no code.
+    console.warn("scan: MV answered 429, wait", this.state.wait);
+    if (++e.tries >= mvPace.tries429) {
+      e.item.status = "error";
+      e.item.message = "Master Vault is busy. Retry later";
+    } else {
+      e.item.status = "queued";
     }
   }
 
@@ -386,33 +565,25 @@ export class ScanQueue {
       }
       const r = await this.mvCall(() => this.d.mv.register(token, code));
       if (r.kind === "error" && r.status === 429) {
-        const next = Math.max(this.state.wait * 2, r.retryAfterMs ?? 0);
-        this.state.wait = Math.min(next, mvPace.max);
-        this.state.banner = `Master Vault is slow: waiting ${Math.round(this.state.wait / 1000)} s`;
-        // Log the 429 without the code.
-        console.warn("scan: MV answered 429, wait", this.state.wait);
-        if (++e.tries >= mvPace.tries429) {
-          e.item.status = "error";
-          e.item.message = "Master Vault is busy. Try again later";
-        } else {
-          e.item.status = "queued";
-        }
+        this.backoff(e, r.retryAfterMs);
         await this.save();
         return true;
       }
       this.state.wait = mvPace.base;
-      this.state.banner = this.state.banner.startsWith("Master Vault is slow")
-        ? ""
-        : this.state.banner;
+      if (this.state.banner.startsWith("Master Vault is slow")) {
+        this.state.banner = "";
+      }
       if (r.kind === "owned") {
-        let deckId = r.deckId;
+        // A 409 has no UUID: kf.c may know it, or the codes route tells.
+        const deckId =
+          r.deckId ??
+          (await this.d.kfc.lookup(h)) ??
+          (await this.mvCall(() => this.d.mv.deckIdForCode(token, code)));
         if (deckId === null) {
-          // A 409 has no UUID: kf.c may know it, or the codes route tells.
-          deckId =
-            (await this.d.kfc.lookup(h)) ??
-            (await this.mvCall(() => this.d.mv.deckIdForCode(token, code)));
+          await this.finish(e, "error", null, h, "Registered, but the deck is not known. Retry");
+        } else {
+          await this.finish(e, "owned", deckId, h);
         }
-        await this.finish(e, "owned", deckId, h);
       } else if (r.kind === "claimed") {
         await this.finish(e, "claimed", null, h, "Claimed by another user");
       } else if (r.kind === "invalid") {
@@ -422,8 +593,16 @@ export class ScanQueue {
       }
       return true;
     } catch (err) {
+      if (err instanceof MvRateLimit) {
+        this.backoff(e, err.retryAfterMs);
+        await this.save();
+        return true;
+      }
       if (err instanceof AuthError) {
-        return this.stop(e, "Sign in to Master Vault again");
+        return this.stop(
+          e,
+          isMvAuth(err) ? "Sign in to Master Vault again" : "Sign in to keyforge.cards again",
+        );
       }
       // A kf.c or network failure: keep the scan and wait for a retry.
       return this.stop(e, "Could not reach keyforge.cards or Master Vault. Retry");
@@ -438,7 +617,8 @@ export class ScanQueue {
     return false;
   }
 
-  // Finish marks the deck as mine, remembers the hash, and files the copy.
+  // Finish marks the deck as mine, remembers the hash, and updates the copy.
+  // The code stays only for an error, so that Retry can use it.
   private async finish(
     e: Entry,
     status: ItemStatus,
@@ -452,32 +632,55 @@ export class ScanQueue {
     if (deckId !== null && hash !== null && !e.clone) {
       await this.d.kfc.rememberHash(hash, deckId);
     }
+    let copy = this.copies.get(e.copyId);
+    if (copy !== undefined) {
+      if (status !== "filed") {
+        copy.status = status;
+      }
+      copy.deckId = deckId ?? copy.deckId;
+      copy = await this.reconcile(e, copy);
+      if (e.opts.fileAway && copy.slot !== null) {
+        copy.dirty = true;
+        await this.push(copy);
+      }
+    }
     e.item.status = status;
     e.item.deckId = deckId;
-    e.item.message = message;
-    const id = hash ?? `deck:${e.deckId ?? ""}`;
-    const old = this.copies.get(id);
-    const copy: Copy = old ?? {
-      copyId: id,
-      hash,
-      deckId,
-      slot: null,
-      status,
-      clone: e.clone,
-      history: [],
-      dirty: false,
-    };
-    copy.deckId = deckId ?? copy.deckId;
-    copy.status = status;
-    this.copies.set(id, copy);
-    if (e.opts.fileAway) {
-      await this.file(e, copy);
-      copy.dirty = true;
-      await this.push(copy);
+    if (message !== "") {
+      e.item.message = message;
     }
-    // The code is not needed after the deck is done.
-    e.code = null;
+    if (status !== "error") {
+      e.code = null;
+    }
+    this.prune();
     await this.save();
+  }
+
+  // Reconcile joins two copies of one deck: a deck URL and a code, or a
+  // scan of a deck that is already filed. Add keeps the slot that exists,
+  // Refile keeps the new one.
+  private async reconcile(e: Entry, copy: Copy): Promise<Copy> {
+    if (copy.clone || copy.deckId === null) {
+      return copy;
+    }
+    const other = this.find(copy.deckId, copy.copyId);
+    if (other === undefined) {
+      return copy;
+    }
+    if (e.opts.mode === "add" || !e.opts.fileAway) {
+      other.hash ??= copy.hash;
+      other.status = copy.status;
+      this.copies.delete(copy.copyId);
+      e.copyId = other.copyId;
+      e.item.slot = other.slot;
+      e.item.message = `Already filed at ${other.slot ?? ""}`;
+      other.dirty = true;
+      return other;
+    }
+    copy.hash ??= other.hash;
+    copy.history.unshift(...other.history);
+    this.copies.delete(other.copyId);
+    return copy;
   }
 
   private async push(copy: Copy): Promise<void> {
@@ -485,48 +688,8 @@ export class ScanQueue {
       await this.d.kfc.saveCopy(copy);
       copy.dirty = false;
     } catch {
-      // The copy stays dirty: the next change or sync sends it again.
+      // The copy stays dirty: the next sync or an idle queue sends it again.
       copy.dirty = true;
     }
-  }
-
-  private async file(e: Entry, copy: Copy): Promise<void> {
-    if (copy.slot !== null && e.opts.mode === "add") {
-      e.item.slot = copy.slot;
-      e.item.message = `Already filed at ${copy.slot}`;
-      return;
-    }
-    const s = await this.d.settings();
-    const layout = parseLayout(s.layout);
-    if (layout.boxes === undefined) {
-      e.item.message = `Fix the box layout: ${layout.errors[0]?.message ?? ""}`;
-      return;
-    }
-    const used = new Set<string>();
-    for (const c of this.copies.values()) {
-      if (c.slot !== null && c !== copy) {
-        used.add(c.slot);
-      }
-    }
-    const boxes: Box[] = layout.boxes;
-    const reserved = e.opts.reservedBox;
-    const pick: Pick = nextSlot(
-      boxes,
-      { used, last: this.state.lastSlot },
-      reserved !== undefined && reserved !== "" ? { reserved } : s.fillGaps ? "fillGaps" : "append",
-    );
-    if ("error" in pick) {
-      e.item.message = pick.error;
-      return;
-    }
-    copy.slot = pick.slot;
-    copy.history.push({ at: this.d.now(), slot: pick.slot, status: copy.status });
-    if (reserved === undefined || reserved === "") {
-      this.state.lastSlot = pick.slot;
-    }
-    if (pick.newBox) {
-      this.state.banner = `Started new box ${pick.box.id}`;
-    }
-    e.item.slot = pick.slot;
   }
 }

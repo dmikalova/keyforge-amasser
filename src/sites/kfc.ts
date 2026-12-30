@@ -198,7 +198,24 @@ export class Kfc {
   /** Copies returns the copies of the user, with their slots and history. */
   async copies(refresh: string, signal?: AbortSignal): Promise<Copy[]> {
     const r = obj(await this.api(refresh, "GET", "/api/amasser/copies", signal));
-    return arr(r["copies"]).map((c) => ({ ...(obj(c) as unknown as Copy), dirty: false }));
+    return arr(r["copies"]).map((c): Copy => {
+      const o = obj(c);
+      const hash = str(o["hash"]);
+      return {
+        copyId: str(o["copyId"]),
+        hash: hash === "" ? null : hash,
+        deckId: str(o["deckId"]) || null,
+        slot: str(o["slot"]) || null,
+        status: str(o["status"]) || "owned",
+        clone: o["clone"] === true,
+        history: arr(o["history"]).map((h) => ({
+          at: typeof obj(h)["at"] === "number" ? (obj(h)["at"] as number) : 0,
+          slot: str(obj(h)["slot"]) || null,
+          status: str(obj(h)["status"]),
+        })),
+        dirty: false,
+      };
+    });
   }
 
   /** SaveCopy creates or updates a copy. A write appends a history row. */

@@ -28,6 +28,17 @@ export type RegisterResult =
   | { kind: "invalid"; status: number } // 400, 404
   | { kind: "error"; status: number | null; retryAfterMs: number | null }; // 429, 5xx, network
 
+/** MvRateLimit is a 429 of MV on a route that has no result type. It holds no code. */
+export class MvRateLimit extends Error {
+  readonly retryAfterMs: number | null;
+
+  constructor(retryAfterMs: number | null) {
+    super("MV answered 429");
+    this.name = "MvRateLimit";
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
 const retryAfter = (r: Response): number | null => {
   const v = r.headers.get("retry-after");
   const n = v === null || v.trim() === "" ? NaN : Number(v);
@@ -163,6 +174,9 @@ export class Mv {
     }
     if (r.status === 404) {
       return null;
+    }
+    if (r.status === 429) {
+      throw new MvRateLimit(retryAfter(r));
     }
     if (!r.ok) {
       throw new Error(`MV deck code lookup failed: HTTP ${r.status}`);
