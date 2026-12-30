@@ -495,8 +495,7 @@ const handle = async (r: Request): Promise<unknown> => {
     }
     case "REMOVE_ACCOUNT": {
       if (r.site === "kfc") {
-        engine.cancel();
-        await engine.dropConnect(true);
+        await engine.removeKfc();
         const a = (await store.accounts("kfc")).find((x) => x.id === r.id);
         if (a !== undefined) {
           // A failed revoke still forgets the token. The account page can end the session.

@@ -919,7 +919,12 @@ export class Engine {
    */
   async keepConnect(s: Settings): Promise<Settings> {
     const m = await this.marker();
-    if (m === undefined || m.known || (await this.d.store.settings()).updatedAt !== 0) {
+    if (
+      m === undefined ||
+      m.known ||
+      m.noSync === true ||
+      (await this.d.store.settings()).updatedAt !== 0
+    ) {
       return s;
     }
     return { ...s, targets: { ...s.targets, kfc: true }, updatedAt: 0 };
@@ -935,17 +940,26 @@ export class Engine {
     // A second click on the same account sees an account that exists: the
     // first click knew better. A click on another account replaces the marker.
     const old = await this.marker();
-    const same = old?.account === account;
     await this.d.store.setMeta(connectKey, {
-      known: same ? old.known : known,
+      known: old?.account === account ? old.known : known,
       account,
-      // The same account keeps its id: a sync that runs the connect clears it.
-      id: same ? old.id : `${this.d.now()}-${++this.connects}`,
+      // Each click has its own id: a running sync that clears the marker of an
+      // older click must not clear this one.
+      id: `${this.d.now()}-${++this.connects}`,
     });
-    // A sync that already waits for the marker (running or queued) uses it.
-    if (old === undefined || !this.busy()) {
-      this.again("signin");
+    // A sync that has no marker left to run is a normal sync.
+    this.again("signin");
+  }
+
+  /**
+   * RemoveKfc is for a removed keyforge.cards account: it ends the pending
+   * connect, and aborts the running sync only if that sync may run it.
+   */
+  async removeKfc(): Promise<void> {
+    if (await this.connectPending()) {
+      this.ctrl?.abort(new Error("Cancelled"));
     }
+    await this.dropConnect(true);
   }
 
   /** AfterRestart asks for the sync that a connect still needs, unless a cancel ended it. */
