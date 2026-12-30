@@ -157,6 +157,8 @@ export class Engine {
   private noAccess = new Set<Site>();
   /** The decks that the running sync added, by site. */
   private added: Partial<Record<Site, number>> = {};
+  /** The target accounts that the running sync went through. */
+  private checked = 0;
 
   private readonly d: Deps;
   private readonly p: Pace;
@@ -289,6 +291,7 @@ export class Engine {
     const { store, now } = this.d;
     this.errors = [];
     this.added = {};
+    this.checked = 0;
     this.accolades = new Map();
     this.noAccess = new Set();
     this.run = now();
@@ -326,6 +329,7 @@ export class Engine {
           if (settings.off.includes(accountKey(a))) {
             continue;
           }
+          this.checked++;
           await this.each(a, signal, () => this.target(t, a, settings, signal));
         }
       }
@@ -354,9 +358,12 @@ export class Engine {
       const added = Object.entries(this.added)
         .filter(([, n]) => n > 0)
         .map(([site, n]) => `${siteNames[site as Site]} +${n}`);
+      const nothing =
+        added.length === 0 && this.errors.length === 0 && !signal.aborted && this.checked > 0;
       const summary = [
         `in ${Math.round((now() - this.run) / 1000)} s`,
         ...(added.length === 0 ? [] : [`added ${added.join(", ")}`]),
+        ...(nothing ? ["everything is already synced"] : []),
         ...(this.errors.length === 0 ? [] : [`${this.errors.length} errors`]),
         ...(signal.aborted ? ["cancelled"] : []),
       ].join("; ");

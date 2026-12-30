@@ -19,7 +19,7 @@ describe("settings", () => {
       notes: { winner: "dok" },
       mapping: { "kfc:1": ["u1", 5] },
     });
-    expect(s.targets).toEqual({ dok: false, tco: true, kfc: false });
+    expect(s.targets).toEqual({ dok: false, tco: true, kfc: true });
     expect(s.notes).toEqual({ sync: false, tags: false, winner: "dok" });
     expect(normalize({}).notes.winner).toBe("none");
     expect(s.mapping).toEqual({ "kfc:1": ["u1"] });
@@ -44,7 +44,7 @@ describe("settings", () => {
       true,
       false,
     ]);
-    expect(s.targets.kfc).toBe(false);
+    expect(s.targets.kfc).toBe(true);
     expect(s.notes.winner).toBe("none");
   });
 
@@ -113,14 +113,14 @@ describe("store", () => {
     await kv.set({ "zmv.a": true, "zdok.a": true });
     const s = new Store(kv);
     await s.migrate({});
-    expect((await s.settings()).targets).toEqual({ dok: true, tco: false, kfc: false });
+    expect((await s.settings()).targets).toEqual({ dok: true, tco: false, kfc: true });
   });
 
   it("gives a new install the defaults", async () => {
     const s = new Store(new MemoryKV());
     await s.migrate({});
     const got = await s.settings();
-    expect(got.targets).toEqual({ dok: false, tco: false, kfc: false });
+    expect(got.targets).toEqual({ dok: false, tco: false, kfc: true });
     expect(got.notes.winner).toBe("none");
   });
 

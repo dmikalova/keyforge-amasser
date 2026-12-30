@@ -242,6 +242,46 @@ describe("the sync", () => {
   });
 });
 
+describe("first sync to keyforge.cards", () => {
+  const kfcRig = async () => {
+    const r = rig();
+    // A new profile: no settings are stored, so the engine uses the defaults.
+    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    mvDecks(r.net, "u1", () => deckIds(30));
+    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    // keyforge.cards already has every deck: it answers 204 and changes nothing.
+    r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
+    return r;
+  };
+
+  it("sends the decks to a connected account without a settings change", async () => {
+    const r = await kfcRig();
+    await run(r);
+    expect(r.net.count("POST", /\/api\/amasser\/mine$/)).toBe(1);
+    expect(Object.keys(await r.store.done("kfc", "k1"))).toHaveLength(30);
+    expect((await r.store.status()).error).toBe("");
+  });
+
+  it("says that everything is synced when nothing was needed", async () => {
+    const r = await kfcRig();
+    await run(r);
+    await r.store.clearLog();
+    r.net.calls = [];
+    await run(r);
+    expect(r.net.count("POST", /\/api\/amasser\/mine$/)).toBe(0);
+    const end = (await r.store.log()).find((e) => e.step === "end");
+    expect(end?.text).toMatch(/^sync end in \d+ s; everything is already synced$/);
+  });
+});
+
 describe("targets", () => {
   const base = async (
     r: ReturnType<typeof rig>,

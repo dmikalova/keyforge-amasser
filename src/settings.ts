@@ -2,7 +2,9 @@ import type { NotesWinner, Settings, Target } from "./types.ts";
 import { targets } from "./types.ts";
 
 export const defaults = (): Settings => ({
-  targets: { dok: false, tco: false, kfc: false },
+  // A connected keyforge.cards account is one the person signed in to on
+  // purpose, and the mark only says which decks are theirs.
+  targets: { dok: false, tco: false, kfc: true },
   auto: false,
   reports: false,
   links: { dok: false, kfc: false, dokKfc: false },
