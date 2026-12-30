@@ -1,5 +1,6 @@
 import { arr, call, type Fetch, HttpError, obj, sleep, str } from "../http.ts";
 import { normalize } from "../settings.ts";
+import type { Copy } from "../scan/queue.ts";
 import type { Settings } from "../types.ts";
 
 export const loginBase = "https://login.keyforge.cards";
@@ -165,5 +166,44 @@ export class Kfc {
   /** SetNotes sets the note and the full tag list of each deck. */
   async setNotes(refresh: string, decks: KfcDeck[], signal?: AbortSignal): Promise<void> {
     await this.api(refresh, "POST", "/api/amasser/notes", signal, { decks });
+  }
+
+  /**
+   * DeckOfHash asks the deck database for the deck of a code hash, so that a
+   * scan of a known deck needs no MV call. It returns null for an unknown
+   * hash. The route answers only the extension token, never a page.
+   */
+  async deckOfHash(refresh: string, hash: string, signal?: AbortSignal): Promise<string | null> {
+    try {
+      const r = obj(await this.api(refresh, "GET", `/api/amasser/hashes/${hash}`, signal));
+      return str(r["deckId"]) || null;
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /** RememberHash stores the hash of a code on its deck. It sends no code. */
+  async rememberHash(
+    refresh: string,
+    hash: string,
+    deckId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.api(refresh, "PUT", `/api/amasser/hashes/${hash}`, signal, { deckId });
+  }
+
+  /** Copies returns the copies of the user, with their slots and history. */
+  async copies(refresh: string, signal?: AbortSignal): Promise<Copy[]> {
+    const r = obj(await this.api(refresh, "GET", "/api/amasser/copies", signal));
+    return arr(r["copies"]).map((c) => ({ ...(obj(c) as unknown as Copy), dirty: false }));
+  }
+
+  /** SaveCopy creates or updates a copy. A write appends a history row. */
+  async saveCopy(refresh: string, c: Copy, signal?: AbortSignal): Promise<void> {
+    const { dirty: _dirty, ...body } = c;
+    await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, body);
   }
 }

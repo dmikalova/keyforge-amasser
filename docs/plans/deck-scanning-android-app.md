@@ -38,12 +38,20 @@ Status: approved by the user for phase 1, tasks 1 and 2 first (2026-12-30).
   the scan shows that slot and changes nothing. A clone code (`C-`) asks the
   user to link it to the original deck, and then the deck shows two
   locations: the original and the clone.
-- **OPEN, to decide in task 3:** the user wants the code hash in the public
-  deck data, not in the private copy. ADR 0001 keeps the hash in the private
-  copy and answers a hash lookup for one user only. A public hash lets any
-  scan find the deck without MV, but it also lets anyone who holds a code
-  confirm which deck it is. The code cannot be reversed from the hash.
-  Until the user decides, task 3 follows ADR 0001.
+- **The code hash is in the deck database (decided 2026-12-30).** It is
+  deck data, not personal data, so that Amasser can ask "was this deck
+  scanned, and do we know it" without an MV call (MV is rate limited). This
+  changes ADR 0001 (the PR of task 3 updates it). Two routes, which answer
+  only an extension token (Bearer) and never a cookie or a page:
+  `GET /api/amasser/hashes/{hash}` returns `{deckId}` or 404, and
+  `PUT /api/amasser/hashes/{hash}` with `{deckId}`. The slot and the status
+  stay private to the owner: `GET /api/amasser/copies` and
+  `PUT /api/amasser/copies/{copyId}` (task 3). A known owned copy of the
+  user skips MV; a 409 asks the hash route for the UUID before it uses the
+  MV codes route.
+- **The scan options are not in `Settings` yet.** The queue reads them from
+  a `settings()` dependency. They join the synced settings in task 7, when
+  kf.c accepts the new fields.
 
 Sources: the Notion page "Amasser — deck scanning, locations and the Android
 app" and ADRs 0001 to 0005 in `docs/adr/`. If this plan and an ADR do not
