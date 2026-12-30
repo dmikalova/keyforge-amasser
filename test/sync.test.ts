@@ -411,7 +411,7 @@ describe("a keyforge.cards connect during a sync", () => {
 
   it("waits for the sync, turns the copy on, and syncs again", async () => {
     const { r, release } = await pending();
-    await r.engine.connectKfc(false);
+    await r.engine.connectKfc(false, "k1");
     expect(await r.engine.connectPending()).toBe(true);
     expect((await r.store.settings()).targets.kfc).toBe(false);
     release();
@@ -426,8 +426,8 @@ describe("a keyforge.cards connect during a sync", () => {
 
   it("makes one flip and one sync for a double connect", async () => {
     const { r, release } = await pending();
-    await r.engine.connectKfc(false);
-    await r.engine.connectKfc(true);
+    await r.engine.connectKfc(false, "k1");
+    await r.engine.connectKfc(true, "k1");
     release();
     await tick();
     await r.engine.wait();
@@ -449,7 +449,7 @@ describe("a keyforge.cards connect during a sync", () => {
       }
       return wait();
     };
-    await r.engine.connectKfc(false);
+    await r.engine.connectKfc(false, "k1");
     release();
     await tick();
     await wait();
@@ -460,7 +460,7 @@ describe("a keyforge.cards connect during a sync", () => {
 
   it("does not start a sync after a cancel, but still turns the copy on", async () => {
     const { r, release } = await pending();
-    await r.engine.connectKfc(false);
+    await r.engine.connectKfc(false, "k1");
     await r.engine.dropConnect(false);
     r.engine.cancel();
     release();
@@ -471,51 +471,130 @@ describe("a keyforge.cards connect during a sync", () => {
     expect(starts(r)).toBe(1);
     expect(r.engine.busy()).toBe(false);
   });
+});
 
-  it("does nothing after a reset, and starts no sync", async () => {
-    const { r, release } = await pending();
-    await r.engine.connectKfc(false);
-    r.engine.cancel();
-    release();
-    await r.engine.dropConnect(true, true);
-    await r.engine.wait();
-    await r.store.clear();
-    await tick();
-    expect(await r.engine.connectPending()).toBe(false);
-    expect((await r.store.settings()).updatedAt).toBe(0);
-    expect(r.engine.busy()).toBe(false);
-    expect(flips(r)).toBe(0);
-  });
-
-  it("finishes a connect from the marker after a worker restart", async () => {
+describe("the recovery of a keyforge.cards connect", () => {
+  const tick = () => new Promise<void>((r) => setTimeout(r, 20));
+  const off = { ...defaults(), targets: { dok: false, tco: false, kfc: false } };
+  const setup = async (remote: Settings | null = null, status = 200) => {
     const r = rig();
-    await r.store.setSettings({ ...defaults(), targets: { dok: false, tco: false, kfc: false } });
+    await r.store.setSettings(off);
     await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
     r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
       json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
     }));
-    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
-      json: { settings: null },
-    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () =>
+      status === 200 ? { json: { settings: remote } } : { status, json: {} },
+    );
     r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
-    await r.store.setMeta("connect.pending", { known: false });
-    // A new worker has no memory of the click: the marker is all it has.
-    await r.engine.recoverConnect();
+    return r;
+  };
+  const flipped = (r: ReturnType<typeof rig>) =>
+    r.net.calls.some(
+      (c) => c.method === "PUT" && (c.body as { settings: Settings }).settings.targets.kfc,
+    );
+
+  it("finishes a connect from the marker after a restart and asks for a sync", async () => {
+    const r = await setup();
+    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
+    expect(await r.engine.recoverConnect()).toBe(true);
     expect((await r.store.settings()).targets.kfc).toBe(true);
     expect(await r.engine.connectPending()).toBe(false);
   });
 
-  it("keeps the copy on when a stale page saves settings while the connect waits", async () => {
-    const { r, release } = await pending();
-    await r.engine.connectKfc(false);
-    const kept = await r.engine.keepConnect({
-      ...defaults(),
-      targets: { dok: false, tco: false, kfc: false },
-    });
-    expect(kept.targets.kfc).toBe(true);
+  it("asks for no sync after a cancel, and still turns the copy on", async () => {
+    const r = await setup();
+    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
+    await r.engine.dropConnect(false);
+    expect(await r.engine.recoverConnect()).toBe(false);
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+  });
+
+  it("clears the marker when kf.c fails, and forces nothing afterwards", async () => {
+    const r = await setup(null, 500);
+    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
+    await r.engine.recoverConnect();
+    expect(await r.engine.connectPending()).toBe(false);
+    const page = await r.engine.keepConnect(off);
+    expect(page.targets.kfc).toBe(false);
+    expect((await r.store.settings()).targets.kfc).toBe(false);
+  });
+
+  it("forces the copy only for a new account with no saved settings", async () => {
+    const r = await setup();
+    const marker = (known: boolean) =>
+      r.store.setMeta("connect.pending", { known, account: "k1", id: "1" });
+    await marker(false);
+    const forced = await r.engine.keepConnect({ ...off, updatedAt: 50 });
+    expect(forced.targets.kfc).toBe(true);
+    expect(forced.updatedAt).toBe(0);
+    await marker(true);
+    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
+    await marker(false);
+    await r.store.setSettings({ ...off, updatedAt: 9 });
+    expect((await r.engine.keepConnect(off)).targets.kfc).toBe(false);
+  });
+
+  it("keeps the saved off of an account that holds settings", async () => {
+    const remote = { ...off, updatedAt: 99 };
+    const r = await setup(remote);
+    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
+    await r.engine.recoverConnect();
+    expect((await r.store.settings()).targets.kfc).toBe(false);
+    expect(flipped(r)).toBe(false);
+  });
+
+  it("gives two callers the same run", async () => {
+    const r = await setup();
+    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
+    const [a, b] = await Promise.all([r.engine.recoverConnect(), r.engine.recoverConnect()]);
+    expect([a, b]).toEqual([true, true]);
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+  });
+
+  it("does nothing after a reset that comes while the connect reads the account", async () => {
+    const r = await setup();
+    await r.store.setMeta("connect.pending", { known: false, account: "k1", id: "1" });
+    let release = () => {};
+    r.net.hold = new Promise<void>((res) => (release = res));
+    const run = r.engine.recoverConnect();
+    await tick();
+    const drop = r.engine.dropConnect(true, true);
+    r.net.hold = null;
+    release();
+    await drop;
+    await run.catch(() => {});
+    await r.store.clear();
+    await tick();
+    expect(flipped(r)).toBe(false);
+    expect((await r.store.settings()).updatedAt).toBe(0);
+    expect(await r.engine.connectPending()).toBe(false);
+  });
+
+  it("gives the flip to the new account after a switch during a sync", async () => {
+    const r = await setup();
+    await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
+    mvDecks(r.net, "u1", () => deckIds(1));
+    r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+    r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
+    let release = () => {};
+    r.net.hold = new Promise<void>((res) => (release = res));
+    expect(r.engine.start("button")).toBe(true);
+    await tick();
+    // An existing account A connects, then a new account B replaces it.
+    await r.engine.connectKfc(true, "k1");
+    await r.engine.dropConnect(true);
+    await r.store.removeAccount("kfc", "k1");
+    await r.store.putAccount(account({ site: "kfc", id: "k2", token: "refresh2" }));
+    await r.engine.connectKfc(false, "k2");
+    r.net.hold = null;
     release();
     await tick();
     await r.engine.wait();
+    await tick();
+    await r.engine.wait();
+    expect((await r.store.settings()).targets.kfc).toBe(true);
+    expect(await r.engine.connectPending()).toBe(false);
   });
 });
 

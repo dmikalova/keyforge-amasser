@@ -292,7 +292,9 @@ const init = async (): Promise<void> => {
   if (s.state === "running" && !engine.busy() && Date.now() - s.heartbeat > pace.stale) {
     await store.setStatus({ state: "idle", stage: "", error: "The sync stopped. Start it again." });
   }
-  await engine.recoverConnect().catch(() => {});
+  if (await engine.recoverConnect().catch(() => false)) {
+    engine.again("signin");
+  }
   await updateAlarm();
 };
 
@@ -514,6 +516,7 @@ const handle = async (r: Request): Promise<unknown> => {
           await kfc.revoke(a.token).catch(() => {});
         }
         if (a.id !== u.id) {
+          await engine.dropConnect(true);
           await scanQueue.forgetCopies();
           await store.removeAccount("kfc", a.id);
         }
@@ -526,7 +529,7 @@ const handle = async (r: Request): Promise<unknown> => {
         signedOut: false,
         seen: Date.now(),
       });
-      await engine.connectKfc(known);
+      await engine.connectKfc(known, u.id);
       return state();
     }
     case "AUTH_DOK":

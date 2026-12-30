@@ -36,6 +36,16 @@ const accoladesKey = (a: Account): string => `accolades.kfc.${a.id}`;
 export const kfcOff =
   'keyforge.cards copy is off: turn on "Copy MV decks to KF Decks" in the settings';
 
+interface ConnectMarker {
+  known: boolean;
+  /** The keyforge.cards account of the connect. */
+  account: string;
+  /** The id of the connect, so that a later connect does not lose its marker. */
+  id: string;
+  /** A cancel asked for no sync after the connect. */
+  noSync?: boolean;
+}
+
 /** ConnectKey names the keyforge.cards connect that waits for a running sync. */
 const connectKey = "connect.pending";
 
@@ -174,14 +184,13 @@ export class Engine {
   private firstKfc = false;
   /** Whether the running sync clears the done map of a keyforge.cards account. */
   private resyncKfc = false;
-  /** The deferred connect of this worker, if one waits for the running sync. */
-  private deferred: Promise<void> | null = null;
+  /** The deferred connect of this worker, with the epoch it belongs to. */
+  private deferred: { epoch: number; done: Promise<void> } | null = null;
   /** Reset and a removed account end a pending connect: its epoch changes. */
   private epoch = 0;
-  /** A cancel keeps the connect but not the sync that follows it. */
-  private cancels = 0;
-  /** Whether a connect recovery runs now. */
-  private recovering = false;
+  /** The connect that runs now, and the controller that a reset aborts. */
+  private recovery: { done: Promise<boolean>; ctrl: AbortController } | null = null;
+  private connects = 0;
 
   private readonly d: Deps;
   private readonly p: Pace;
@@ -325,7 +334,7 @@ export class Engine {
     this.accolades = new Map();
     this.noAccess = new Set();
     this.run = now();
-    await this.recoverConnect().catch(() => {});
+    await this.recoverConnect(signal).catch(() => {});
     this.say(`sync start: ${reason}${only === "" ? "" : ` (${only})`}`, { step: "start" });
     this.d.notify(
       await store.setStatus({
@@ -899,103 +908,143 @@ export class Engine {
     );
   }
 
+  private marker(): Promise<ConnectMarker | undefined> {
+    return this.d.store.meta<ConnectMarker>(connectKey);
+  }
+
   /** ConnectPending tells whether a keyforge.cards connect still waits to run. */
   async connectPending(): Promise<boolean> {
-    return (await this.d.store.meta<{ known: boolean }>(connectKey)) !== undefined;
+    return (await this.marker()) !== undefined;
   }
 
   /**
    * KeepConnect returns settings from the page with the keyforge.cards copy
-   * on while a connect is pending: a page that opened before the connect
-   * sends the old "off", and the connect turns the copy on after the sync.
+   * on while a connect of a new account waits and no settings were ever
+   * saved: a page that opened before the connect sends the old "off". The
+   * time stays 0, so the settings that the account kept still win.
    */
   async keepConnect(s: Settings): Promise<Settings> {
-    return (await this.connectPending()) ? { ...s, targets: { ...s.targets, kfc: true } } : s;
+    const m = await this.marker();
+    if (m === undefined || m.known || (await this.d.store.settings()).updatedAt !== 0) {
+      return s;
+    }
+    return { ...s, targets: { ...s.targets, kfc: true }, updatedAt: 0 };
   }
 
   /**
-   * ConnectKfc finishes a keyforge.cards connect. A running sync reads the
-   * settings once at its start and must not see them change, so a connect
-   * during a sync is kept as a marker in the storage (a stopped worker still
-   * finds it) and runs after the sync, which then runs again.
+   * ConnectKfc records a keyforge.cards connect, the latest one, and runs it.
+   * A running sync reads the settings once at its start and must not see
+   * them change, so the connect waits for it and the sync runs again. The
+   * marker is in the storage, so a stopped worker finds it.
    */
-  async connectKfc(known: boolean): Promise<void> {
-    if (!this.busy() && !(await this.connectPending())) {
-      await this.connectedKfc(known).catch(() => {});
-      return;
-    }
-    if (!(await this.connectPending())) {
-      await this.d.store.setMeta(connectKey, { known });
-    }
-    if (this.deferred !== null) {
+  async connectKfc(known: boolean, account: string): Promise<void> {
+    // A second click on the same account sees an account that exists: the
+    // first click knew better. A click on another account replaces the marker.
+    const old = await this.marker();
+    await this.d.store.setMeta(connectKey, {
+      known: old?.account === account ? old.known : known,
+      account,
+      id: `${this.d.now()}-${++this.connects}`,
+    });
+    if (!this.busy()) {
+      await this.recoverConnect().catch(() => {});
       return;
     }
     const epoch = this.epoch;
-    const cancels = this.cancels;
-    this.deferred = (async () => {
-      try {
+    if (this.deferred?.epoch === epoch) {
+      return;
+    }
+    const mine: { epoch: number; done: Promise<void> } = {
+      epoch,
+      done: (async () => {
         while (this.busy()) {
           await this.wait().catch(() => {});
         }
-        if (this.epoch !== epoch) {
-          return;
-        }
-        await this.recoverConnect();
-        if (this.epoch === epoch && this.cancels === cancels) {
+        if (this.epoch === epoch && (await this.recoverConnect().catch(() => false))) {
           this.again("signin");
         }
-      } catch {
+      })()
+        .catch(() => {})
+        .finally(() => {
+          if (this.deferred === mine) {
+            this.deferred = null;
+          }
+        }),
+    };
+    this.deferred = mine;
+  }
+
+  /**
+   * RecoverConnect runs the connect that the marker holds, and clears the
+   * marker whatever the result: a failed connect forces nothing later. A
+   * cancel of the signal keeps the marker, to run at the next start. Every
+   * caller gets the same run. It tells whether a sync should follow.
+   */
+  recoverConnect(signal?: AbortSignal): Promise<boolean> {
+    if (this.recovery !== null) {
+      return this.recovery.done;
+    }
+    const ctrl = new AbortController();
+    const mine: { done: Promise<boolean>; ctrl: AbortController } = {
+      ctrl,
+      done: this.runConnect(ctrl, signal).finally(() => {
+        if (this.recovery === mine) {
+          this.recovery = null;
+        }
+      }),
+    };
+    this.recovery = mine;
+    return mine.done;
+  }
+
+  private async runConnect(ctrl: AbortController, signal?: AbortSignal): Promise<boolean> {
+    const m = await this.marker();
+    if (m === undefined) {
+      return false;
+    }
+    const sig = signal === undefined ? ctrl.signal : AbortSignal.any([ctrl.signal, signal]);
+    let keep = false;
+    try {
+      await this.connectedKfc(m.known, sig);
+    } catch {
+      keep = sig.aborted && !ctrl.signal.aborted;
+      if (!sig.aborted) {
         this.d.log("keyforge.cards connect failed", {
           site: "kfc",
           step: "settings",
           level: "warn",
         });
-      } finally {
-        this.deferred = null;
       }
-    })();
-  }
-
-  /**
-   * RecoverConnect runs the connect that a marker holds, then clears it. It
-   * runs at the start of a worker and of a sync, so a worker that stopped
-   * after the connect does not lose it.
-   */
-  async recoverConnect(): Promise<void> {
-    if (this.recovering) {
-      return;
     }
-    const m = await this.d.store.meta<{ known: boolean }>(connectKey);
-    if (m === undefined) {
-      return;
+    const now = await this.marker();
+    if (now?.id === m.id && !keep) {
+      await this.d.store.removeMeta(connectKey);
     }
-    this.recovering = true;
-    const epoch = this.epoch;
-    try {
-      await this.connectedKfc(m.known);
-      if (this.epoch === epoch) {
-        await this.d.store.removeMeta(connectKey);
-      }
-    } finally {
-      this.recovering = false;
-    }
+    return !ctrl.signal.aborted && now?.id === m.id && now.noSync !== true && !keep;
   }
 
   /**
    * DropConnect is for a cancel (full false), which keeps the connect but
    * not the sync after it, and for a reset or a removed account (full true),
-   * which end the connect. With settle, it returns when the deferred connect
-   * has ended: a reset needs that before it clears the store, and it has
-   * cancelled the running sync that the connect waits for.
+   * which end the connect. With settle, it returns when the connect has
+   * ended: a reset needs that before it clears the store.
    */
   async dropConnect(full: boolean, settle = false): Promise<void> {
-    this.cancels++;
     if (full) {
       this.epoch++;
       await this.d.store.removeMeta(connectKey);
+      const r = this.recovery;
+      this.recovery = null;
+      r?.ctrl.abort(new Error("Dropped"));
+      if (settle) {
+        await r?.done.catch(() => {});
+        await this.deferred?.done;
+      }
+      return;
     }
-    if (settle) {
-      await this.deferred?.catch(() => {});
+    const m = await this.marker();
+    if (m !== undefined) {
+      await this.d.store.setMeta(connectKey, { ...m, noSync: true });
     }
   }
 
@@ -1004,10 +1053,11 @@ export class Engine {
    * account win. A new account of a person who never saved settings gets the
    * copy turned on: the stored "off" is then the old default, not a choice.
    */
-  async connectedKfc(known: boolean): Promise<void> {
-    const read = await this.settingsSync();
+  async connectedKfc(known: boolean, signal?: AbortSignal): Promise<void> {
+    const read = await this.settingsSync(signal, false);
     // Turn the copy on only after a read of the account: a failed read says
     // nothing about the settings that another browser kept there.
+    signal?.throwIfAborted();
     if (read === null || (read.remote !== null && read.remote.updatedAt !== 0)) {
       return;
     }
@@ -1018,12 +1068,14 @@ export class Engine {
     if (!(await this.d.store.accounts("kfc")).some((x) => !x.signedOut)) {
       return;
     }
+    signal?.throwIfAborted();
     await this.d.store.setSettings({
       ...local,
       targets: { ...local.targets, kfc: true },
       updatedAt: this.d.now(),
     });
-    await this.settingsSync();
+    signal?.throwIfAborted();
+    await this.settingsSync(signal, false);
   }
 
   /**
@@ -1032,7 +1084,10 @@ export class Engine {
    * that the account kept (null for none), or null if it did not read them.
    * Only a sync (with a signal) adds a sign-out to the errors of its run.
    */
-  async settingsSync(signal?: AbortSignal): Promise<{ remote: Settings | null } | null> {
+  async settingsSync(
+    signal?: AbortSignal,
+    report = signal !== undefined,
+  ): Promise<{ remote: Settings | null } | null> {
     const { store, kfc } = this.d;
     const a = (await store.accounts("kfc")).find((x) => !x.signedOut);
     if (a === undefined) {
@@ -1050,7 +1105,7 @@ export class Engine {
     } catch (e) {
       if (e instanceof AuthError) {
         await store.signOut("kfc", a.id, a.token);
-        if (signal !== undefined) {
+        if (report) {
           this.fail(`${siteNames.kfc} ${a.username}: sign in again`, {
             site: "kfc",
             account: a.username,
