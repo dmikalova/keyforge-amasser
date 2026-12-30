@@ -100,9 +100,9 @@ export interface KfcScan {
   /** The deck ID of a hash in the copies of this user, or null. */
   lookup(hash: string): Promise<string | null>;
   mine(ids: string[]): Promise<void>;
-  copies(): Promise<Copy[]>;
-  saveCopy(c: Copy): Promise<void>;
-  deleteCopy(copyId: string): Promise<void>;
+  copies(signal?: AbortSignal): Promise<Copy[]>;
+  saveCopy(c: Copy, signal?: AbortSignal): Promise<void>;
+  deleteCopy(copyId: string, signal?: AbortSignal): Promise<void>;
   /** The taken positions of each box that kf.c keeps, or null if it has none. */
   taken(): Promise<Taken | null>;
 }
@@ -116,6 +116,8 @@ export interface ScanDeps {
   settings(): Promise<ScanSettings>;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** The most time that a sync with kf.c takes, in ms (default 60 000). */
+  syncBudgetMs?: number;
 }
 
 interface Entry {
@@ -128,6 +130,8 @@ interface Entry {
   clone: boolean;
   opts: ScanOpts;
   tries: number;
+  /** False while the scan waits for its copy and slot: a stored scan that the loop must not start. */
+  placed?: boolean;
   /** MV took the code (a 409 without a deck ID): a retry must not register again. */
   registered?: boolean;
 }
@@ -142,6 +146,9 @@ interface State {
   deleted: string[];
   banner: string;
 }
+
+/** The most time that a sync with kf.c takes. */
+const syncBudget = 60_000;
 
 /** The wait between two syncs that a scan starts. */
 const syncEvery = 5 * 60_000;
@@ -166,13 +173,16 @@ export class ScanQueue {
   private entries: Entry[] = [];
   private copies = new Map<string, Copy>();
   /** The taken ranges of kf.c, the last that were read, and whether to read them again. */
-  private taken: Taken | null = null;
   private takenStale = true;
   private takenRead: Promise<Taken | null> = Promise.resolve(null);
-  /** One filing or sync at a time: a pick must not interleave with another pick or a sync. */
+  /** One filing at a time: a pick must not interleave with another pick. */
   private chain: Promise<unknown> = Promise.resolve();
   /** The time of the last sync with kf.c, to run one at most every syncEvery ms. */
   private lastSync = 0;
+  /** It grows when the copies are forgotten: a read that began before it must not write back. */
+  private gen = 0;
+  /** The copies that a push to kf.c carries now. */
+  private readonly inflight = new Set<string>();
   /** The last layout text and its boxes, so that a push does not parse it again. */
   private parsed: { text: string; boxes: Box[] | null } | null = null;
   private state: State = idle();
@@ -201,6 +211,15 @@ export class ScanQueue {
       const c = got[key.copies];
       this.copies = new Map(Array.isArray(c) ? (c as Copy[]).map((x) => [x.copyId, x]) : []);
       this.state = { ...idle(), ...(got[key.state] as Partial<State> | undefined) };
+      // A scan that was stored before its copy and slot were placed (the worker stopped).
+      const waiting = this.entries.filter((e) => e.placed === false);
+      for (const e of waiting) {
+        await this.exclusive(() => this.place(e, e.code === null ? null : e.copyId));
+        delete e.placed;
+      }
+      if (waiting.length > 0) {
+        await this.save();
+      }
       this.kick();
     })();
     return this.loaded;
@@ -239,8 +258,9 @@ export class ScanQueue {
    */
   async reset(): Promise<void> {
     this.entries = [];
+    this.gen++;
     this.copies = new Map();
-    this.taken = null;
+    this.takenRead = Promise.resolve(null);
     this.takenStale = true;
     this.state = idle();
     this.paused = false;
@@ -255,8 +275,9 @@ export class ScanQueue {
    */
   async forgetCopies(): Promise<void> {
     await this.load();
+    this.gen++;
     this.copies = new Map();
-    this.taken = null;
+    this.takenRead = Promise.resolve(null);
     this.takenStale = true;
     this.state.deleted = [];
     this.state.lastSlot = null;
@@ -271,7 +292,7 @@ export class ScanQueue {
   }
 
   private hasWork(): boolean {
-    return this.entries.some((x) => x.item.status === "queued");
+    return this.entries.some((x) => x.item.status === "queued" && x.placed !== false);
   }
 
   private kick(): void {
@@ -376,8 +397,12 @@ export class ScanQueue {
     }
     item.copyId = entry.copyId;
     item.clone = entry.clone;
-    await this.exclusive(() => this.place(entry, hash));
+    // Store the scan before it waits for its place: a worker that stops keeps it.
+    entry.placed = false;
     this.entries.push(entry);
+    await this.save();
+    await this.exclusive(() => this.place(entry, hash));
+    delete entry.placed;
     this.prune();
     await this.save();
     // The answer is the item as the user queued it, before the loop starts on it.
@@ -488,20 +513,26 @@ export class ScanQueue {
   private takenRanges(): Promise<Taken | null> {
     if (this.takenStale) {
       this.takenStale = false;
+      const gen = this.gen;
       // One read at a time: a pick that comes while it is on its way waits for it.
       this.takenRead = (async () => {
+        let got: Taken | null = null;
         try {
-          this.taken = await this.d.kfc.taken();
+          got = await this.d.kfc.taken();
         } catch {
-          this.taken = null;
+          got = null;
         }
-        return this.taken;
+        // The account changed while the read was on its way: its ranges are not ours.
+        if (gen !== this.gen) {
+          return null;
+        }
+        return got;
       })();
     }
     return this.takenRead;
   }
 
-  /** Exclusive runs f after the filings and syncs that came before it. */
+  /** Exclusive runs f after the filings that came before it. */
   private exclusive<T>(f: () => Promise<T>): Promise<T> {
     const run = this.chain.then(f);
     this.chain = run.catch(() => undefined);
@@ -518,7 +549,7 @@ export class ScanQueue {
       return;
     }
     this.lastSync = this.d.now();
-    this.exclusive(() => this.sync()).catch(() => undefined);
+    this.sync().catch(() => undefined);
   }
 
   private retryable(e: Entry): boolean {
@@ -620,23 +651,55 @@ export class ScanQueue {
   }
 
   /**
+   * Fingerprint tells if a copy changed here: any change of what kf.c holds
+   * or of what the scan sets. The merge of a read skips a copy whose
+   * fingerprint is not the one it had before the read.
+   */
+  private fp(c: Copy, withDirty = true): string {
+    return JSON.stringify([
+      c.status,
+      c.deckId,
+      c.slot,
+      c.hash,
+      c.clone,
+      c.history.length,
+      withDirty ? c.dirty : null,
+    ]);
+  }
+
+  /**
    * Sync sends the copies that kf.c did not get, then loads the copies of the
-   * user. A copy that kf.c had and no longer has is gone there (deleted on
-   * the site), and it goes here, if it has no change to send. Only a whole
-   * read counts: a failed or short read throws and prunes nothing.
+   * user. It holds no lock while it waits for kf.c, and it ends after the
+   * time budget. The merge is one step with no wait: it skips a copy that
+   * changed here while the read was on its way, and it prunes (a copy that
+   * kf.c had and no longer has was deleted on the site) only after a whole
+   * read. A read that began before a reset or a new account writes nothing.
    */
   async sync(): Promise<void> {
     await this.load();
-    await this.pushDirty();
+    const gen = this.gen;
+    const signal = AbortSignal.timeout(this.d.syncBudgetMs ?? syncBudget);
+    await this.pushDirty(signal);
     this.takenStale = true;
-    const before = [...this.copies.values()]
-      .filter((c) => c.synced === true && !c.dirty && c.slot !== null)
-      .map((c) => c.copyId);
-    const remote = await this.d.kfc.copies();
+    const before = new Map([...this.copies].map(([id, c]) => [id, this.fp(c)]));
+    const synced = new Set(
+      [...this.copies.values()]
+        .filter((c) => c.synced === true && !c.dirty && c.slot !== null)
+        .map((c) => c.copyId),
+    );
+    const remote = await this.d.kfc.copies(signal);
+    if (gen !== this.gen || signal.aborted) {
+      return;
+    }
+    const unchanged = (c: Copy | undefined): boolean =>
+      c !== undefined &&
+      !c.dirty &&
+      !this.inflight.has(c.copyId) &&
+      before.get(c.copyId) === this.fp(c);
     const there = new Set(remote.map((c) => c.copyId));
-    for (const id of before) {
+    for (const id of synced) {
       const c = this.copies.get(id);
-      if (c !== undefined && !c.dirty && !there.has(id)) {
+      if (!there.has(id) && unchanged(c)) {
         this.copies.delete(id);
       }
     }
@@ -645,25 +708,33 @@ export class ScanQueue {
       if (this.state.deleted.includes(c.copyId)) {
         continue;
       }
-      if (mine === undefined || !mine.dirty) {
+      // A copy that is new here since the read began, or that changed, keeps its own state.
+      if (mine === undefined ? !before.has(c.copyId) : unchanged(mine)) {
         this.copies.set(c.copyId, { ...c, dirty: false, synced: true });
       }
     }
     await this.save();
   }
 
-  private async pushDirty(): Promise<void> {
+  private async pushDirty(signal?: AbortSignal): Promise<void> {
+    const gen = this.gen;
     for (const id of this.state.deleted) {
+      if (signal?.aborted === true || gen !== this.gen) {
+        return;
+      }
       try {
-        await this.d.kfc.deleteCopy(id);
+        await this.d.kfc.deleteCopy(id, signal);
         this.state.deleted = this.state.deleted.filter((x) => x !== id);
       } catch {
         // kf.c did not get it: the next sync or an idle queue tries again.
       }
     }
     for (const c of this.copies.values()) {
+      if (signal?.aborted === true || gen !== this.gen) {
+        return;
+      }
       if (c.dirty) {
-        await this.push(c);
+        await this.push(c, signal);
       }
     }
   }
@@ -688,7 +759,7 @@ export class ScanQueue {
   private async drain(): Promise<void> {
     this.takenStale = true;
     for (;;) {
-      const e = this.entries.find((x) => x.item.status === "queued");
+      const e = this.entries.find((x) => x.item.status === "queued" && x.placed !== false);
       if (e === undefined) {
         await this.pushDirty();
         if (!this.state.banner.startsWith("Started")) {
@@ -878,10 +949,10 @@ export class ScanQueue {
     if (e.opts.mode === "add" || !e.opts.fileAway) {
       other.hash ??= copy.hash;
       other.status = copy.status;
+      other.dirty = true;
       await this.drop(copy, other);
       e.item.slot = other.slot;
       e.item.message = `Already filed at ${other.slot ?? ""}`;
-      other.dirty = true;
       return other;
     }
     copy.hash ??= other.hash;
@@ -920,15 +991,24 @@ export class ScanQueue {
     }
   }
 
-  private async push(copy: Copy): Promise<void> {
+  private async push(copy: Copy, signal?: AbortSignal): Promise<void> {
+    // A copy that is on its way is not sent twice at once; it stays dirty if it changed since.
+    if (this.inflight.has(copy.copyId)) {
+      return;
+    }
+    this.inflight.add(copy.copyId);
     try {
       await this.track(copy);
-      await this.d.kfc.saveCopy(copy);
-      copy.dirty = false;
+      const sent = this.fp(copy, false);
+      await this.d.kfc.saveCopy(copy, signal);
+      // A change that came while the copy was on its way still has to go.
+      copy.dirty = this.fp(copy, false) !== sent;
       copy.synced = true;
     } catch {
       // The copy stays dirty: the next sync or an idle queue sends it again.
       copy.dirty = true;
+    } finally {
+      this.inflight.delete(copy.copyId);
     }
   }
 }

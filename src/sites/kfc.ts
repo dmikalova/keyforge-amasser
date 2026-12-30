@@ -68,12 +68,20 @@ export class Kfc {
   private readonly now: () => number;
   private readonly retryMs: number;
   private readonly takenMs: number;
+  private readonly callMs: number;
 
-  constructor(f: Fetch, now: () => number = Date.now, retryMs = 5000, takenMs = 3000) {
+  constructor(
+    f: Fetch,
+    now: () => number = Date.now,
+    retryMs = 5000,
+    takenMs = 3000,
+    callMs = 8000,
+  ) {
     this.f = f;
     this.now = now;
     this.retryMs = retryMs;
     this.takenMs = takenMs;
+    this.callMs = callMs;
   }
 
   /** Connect checks a new refresh token and returns its user. */
@@ -227,7 +235,14 @@ export class Kfc {
     // A short or odd read must not look like "kf.c has nothing": it throws.
     for (let page = 0; page < 100; page++) {
       const q = after === "" ? "?limit=500" : `?limit=500&after=${encodeURIComponent(after)}`;
-      const r = obj(await this.api(refresh, "GET", `/api/amasser/copies${q}`, signal));
+      const r = obj(
+        await this.api(
+          refresh,
+          "GET",
+          `/api/amasser/copies${q}`,
+          signal ?? AbortSignal.timeout(this.callMs),
+        ),
+      );
       if (!Array.isArray(r["copies"]) || !("next" in r)) {
         throw new Error("kf.c answered the copies with an unexpected body");
       }
@@ -261,11 +276,17 @@ export class Kfc {
       Number.isInteger(pos) &&
       pos >= 0 &&
       pos <= maxPos;
-    await this.api(refresh, "PUT", `/api/amasser/copies/${c.copyId}`, signal, {
-      ...body,
-      history,
-      ...(tracked ? { box, pos } : {}),
-    });
+    await this.api(
+      refresh,
+      "PUT",
+      `/api/amasser/copies/${c.copyId}`,
+      signal ?? AbortSignal.timeout(this.callMs),
+      {
+        ...body,
+        history,
+        ...(tracked ? { box, pos } : {}),
+      },
+    );
   }
 
   /**
@@ -305,6 +326,11 @@ export class Kfc {
 
   /** DeleteCopy removes a copy that joined another copy of the same deck. */
   async deleteCopy(refresh: string, copyId: string, signal?: AbortSignal): Promise<void> {
-    await this.api(refresh, "DELETE", `/api/amasser/copies/${copyId}`, signal);
+    await this.api(
+      refresh,
+      "DELETE",
+      `/api/amasser/copies/${copyId}`,
+      signal ?? AbortSignal.timeout(this.callMs),
+    );
   }
 }

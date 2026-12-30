@@ -169,9 +169,9 @@ const scanQueue = new ScanQueue({
   kfc: {
     lookup: async (h) => kfc.deckOfHash(await kfcToken(), h),
     mine: async (ids) => kfc.mine(await kfcToken(), ids),
-    copies: async () => kfc.copies(await kfcToken()),
-    saveCopy: async (c) => kfc.saveCopy(await kfcToken(), c),
-    deleteCopy: async (id) => kfc.deleteCopy(await kfcToken(), id),
+    copies: async (signal) => kfc.copies(await kfcToken(), signal),
+    saveCopy: async (c, signal) => kfc.saveCopy(await kfcToken(), c, signal),
+    deleteCopy: async (id, signal) => kfc.deleteCopy(await kfcToken(), id, signal),
     taken: async () => kfc.takenRanges(await kfcToken()),
   },
   // Without site access for Master Vault, the queue waits and says so.
