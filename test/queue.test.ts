@@ -690,3 +690,30 @@ describe("scan item clone fields", () => {
     expect(unlinked?.copyId).toBe(clone.copyId);
   });
 });
+
+describe("clone and blank layout review fixes", () => {
+  it("gives a linked clone its deck ID and refuses to link it again", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    const first = await q.scan(`C-${codeN(9)}`, add);
+    await q.idle();
+    expect(first.deckId).toBeNull();
+    await q.linkClone(first.copyId, { code: codeN(1) });
+    const again = await q.scan(`C-${codeN(9)}`, add);
+    expect(again.clone).toBe(true);
+    expect(again.deckId).toBe(uuidOf(codeN(1)));
+    await expect(q.linkClone(first.copyId, { code: codeN(1) })).rejects.toThrow("already linked");
+  });
+
+  it("files nothing and shows no error for a blank layout", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = "  ";
+    const q = w.make();
+    const item = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(item.slot).toBeNull();
+    expect(item.message).toBe("");
+    expect(q.queue()[0]?.message).toBe("");
+  });
+});

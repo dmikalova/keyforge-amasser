@@ -381,6 +381,10 @@ export class ScanQueue {
     }
     e.copyId = copy.copyId;
     e.item.copyId = copy.copyId;
+    // A clone that is already linked has its deck: the page must not ask again.
+    if (e.item.deckId === null && copy.deckId !== null) {
+      e.item.deckId = copy.deckId;
+    }
     if (copy.slot !== null && (e.opts.mode === "add" || !e.opts.fileAway)) {
       e.item.slot = copy.slot;
       e.item.message = `Already filed at ${copy.slot}`;
@@ -402,6 +406,10 @@ export class ScanQueue {
 
   private async pick(e: Entry, copy: Copy): Promise<string | null> {
     const s = await this.d.settings();
+    // A blank layout turns the filing off: no slot, no error.
+    if (s.layout.trim() === "") {
+      return null;
+    }
     const layout = parseLayout(s.layout);
     if (layout.boxes === undefined) {
       e.item.message = `Fix the box layout: ${layout.errors[0]?.message ?? ""}`;
@@ -497,6 +505,9 @@ export class ScanQueue {
     const copy = this.copies.get(copyId);
     if (copy === undefined || !copy.clone) {
       throw new Error("This is not a clone copy");
+    }
+    if (copy.deckId !== null) {
+      throw new Error("This clone is already linked");
     }
     let deckId: string | null;
     if ("deckId" in to) {
