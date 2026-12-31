@@ -1,9 +1,9 @@
 import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
 import { desktopEngine } from "./engine/scan.ts";
-import { AuthError, type Fetch, sleep } from "./http.ts";
+import { AuthError, type Fetch, HttpError, sleep } from "./http.ts";
 import { type ScanOpts, ScanQueue, type ScanSettings } from "./scan/queue.ts";
-import { codePart, type LogFields, route, siteOf } from "./log.ts";
+import { codePart, errorFields, type LogFields, route, siteOf } from "./log.ts";
 import { buildReport, type ErrorReport } from "./report.ts";
 import { dokBase } from "./sites/dok.ts";
 import { normalize } from "./settings.ts";
@@ -12,13 +12,15 @@ import { amasserBase, Kfc } from "./sites/kfc.ts";
 import { Mv, mvBase } from "./sites/mv.ts";
 import { Tco, tcoBase } from "./sites/tco.ts";
 import { type KV, Store } from "./store.ts";
-import { decksFor, Engine, pace } from "./sync.ts";
+import { decksFor, dokFeaturesDefault, dokFeaturesKey, Engine, pace } from "./sync.ts";
 import {
   type Account,
+  type DokFeatures,
   accountKey,
   type Request,
   type Settings,
   type Site,
+  siteNames,
   type State,
   type SyncReason,
   type Target,
@@ -245,6 +247,13 @@ const updateAlarm = async (): Promise<void> => {
  */
 const signedIn = async (a: Account): Promise<void> => {
   const old = (await store.accounts(a.site)).find((x) => x.id === a.id);
+  if (old === undefined || old.signedOut) {
+    note(`${siteNames[a.site]} ${a.username}: signed in`, {
+      site: a.site,
+      account: a.username,
+      step: "signin",
+    });
+  }
   await store.putAccount(a);
   await store.adoptLegacy(a.site, a.id);
   waiters.get(a.site)?.();
@@ -253,8 +262,29 @@ const signedIn = async (a: Account): Promise<void> => {
   }
 };
 
+/**
+ * SignInFailed logs a sign-in token that the site refused or that gave no
+ * user, so a person who is signed in on the site but gets no account has a
+ * line to read. The log never holds the token.
+ */
+const signInFailed = (site: "dok" | "tco", e: unknown): void => {
+  note(
+    `${siteNames[site]}: the sign-in of the browser did not give an account (${
+      e instanceof HttpError ? `HTTP ${e.status}` : "no answer"
+    }). Sign in on the site again.`,
+    { ...errorFields(e), site, step: "signin", level: "warn" },
+  );
+};
+
 const authDok = async (token: string): Promise<void> => {
-  const u = await dok.whoami(token);
+  const u = await dok.whoami(token).catch((e: unknown) => {
+    signInFailed("dok", e);
+    throw e;
+  });
+  if (u.username === "") {
+    signInFailed("dok", new Error("no user name"));
+    throw new Error("DoK gave no user name");
+  }
   await signedIn({
     site: "dok",
     id: u.id,
@@ -266,7 +296,10 @@ const authDok = async (token: string): Promise<void> => {
 };
 
 const authTco = async (token: string): Promise<void> => {
-  const u = await tco.access(token);
+  const u = await tco.access(token).catch((e: unknown) => {
+    signInFailed("tco", e);
+    throw e;
+  });
   await signedIn({
     site: "tco",
     id: u.id,
@@ -323,18 +356,37 @@ const signInTab = async (site: "dok" | "tco", url: string): Promise<void> => {
   await store.setMeta(key, Date.now());
   const signed = new Promise<void>((resolve) => waiters.set(site, resolve));
   const tab = await chrome.tabs.create({ url, active: false });
-  await Promise.race([signed, sleep(tabWaitMs)]);
+  let got = false;
+  await Promise.race([
+    signed.then(() => {
+      got = true;
+    }),
+    sleep(tabWaitMs),
+  ]);
   waiters.delete(site);
+  if (!got) {
+    note(
+      `${siteNames[site]}: no sign-in found in the background tab. Sign in on the site, ` +
+        "and check that the site is turned on in the settings and that its access is allowed.",
+      { site, step: "signin", level: "warn" },
+    );
+  }
   if (tab.id !== undefined) {
     await chrome.tabs.remove(tab.id).catch(() => {});
   }
 };
 
 /** Needs tells if a sync uses the site but has no live account for it. */
-const needs = async (site: "dok" | "tco", s: Settings): Promise<boolean> => {
-  const used = site === "dok" ? s.targets.dok || s.notes.sync || s.notes.tags : s.targets.tco;
-  return used && (await hasAccess(site)) && !(await store.accounts(site)).some((a) => !a.signedOut);
-};
+const needs = async (site: "dok" | "tco", s: Settings): Promise<boolean> =>
+  (await hasAccess(site)) && (await missing(site, s));
+
+/** Used tells if a sync uses a site: a target, or DoK for notes and tags. */
+const used = (site: "dok" | "tco", s: Settings): boolean =>
+  site === "dok" ? s.targets.dok || s.notes.sync || s.notes.tags : s.targets.tco;
+
+/** Missing tells if a sync uses the site but has no live account for it. */
+const missing = async (site: "dok" | "tco", s: Settings): Promise<boolean> =>
+  used(site, s) && !(await store.accounts(site)).some((a) => !a.signedOut);
 
 /** SignInTabs gets the missing DoK and TCO sign-ins before a sync. */
 const signInTabs = async (s: Settings): Promise<void> => {
@@ -370,15 +422,38 @@ const counts = async (
   return { synced: want.filter((id) => done[id] !== undefined).length, expected: want.length };
 };
 
+/** A refusal of DoK is forgotten after this time, so a new Patreon tier gets noticed. */
+const featuresForgetMs = 7 * 24 * 3_600_000;
+
+/** DokFeatures returns what DoK let the account do at the last notes sync. */
+const dokFeatures = async (): Promise<DokFeatures> => {
+  const f = await store.meta<DokFeatures>(dokFeaturesKey);
+  if (f?.at === undefined || Date.now() - f.at > featuresForgetMs) {
+    return dokFeaturesDefault;
+  }
+  return { notes: f.notes, tags: f.tags };
+};
+
 const state = async (): Promise<State> => {
   const settings = await store.settings();
   return {
     version: chrome.runtime.getManifest().version,
     build,
     settings,
+    // A DoK or TCO account that no sync uses stays out of the list.
     accounts: await Promise.all(
-      (await store.accounts()).map(async (a) => ({ ...view(a), ...(await counts(a, settings)) })),
+      (await store.accounts())
+        .filter((a) => (a.site !== "dok" && a.site !== "tco") || used(a.site, settings))
+        .map(async (a) => ({ ...view(a), ...(await counts(a, settings)) })),
     ),
+    dokFeatures: await dokFeatures(),
+    needsSignIn: (
+      await Promise.all(
+        (["dok", "tco"] as const).map(async (site) =>
+          (await missing(site, settings)) ? site : "",
+        ),
+      )
+    ).filter((site) => site !== "") as ("dok" | "tco")[],
     status: await store.status(),
     log: await store.log(),
     reportsAllowed: await reportsAllowed(),
