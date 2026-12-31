@@ -1109,6 +1109,27 @@ export class Engine {
    * account and the keyforge.cards account, for the decks on both sites. DoK
    * tags need a DoK Patreon tier: without it, the tags stay as they are.
    */
+  /**
+   * RefusedNotDead tells a refusal of one DoK route from a dead token: a
+   * token that still names its user is fine. A dead one signs the account
+   * out and throws.
+   */
+  private async refusedNotDead(a: Account, signal: AbortSignal): Promise<void> {
+    try {
+      await this.d.dok.whoami(a.token, signal);
+    } catch (e) {
+      if (e instanceof AuthError) {
+        await this.d.store.signOut("dok", a.id, a.token);
+        this.fail(`${siteNames.dok} ${a.username}: sign in again`, {
+          site: "dok",
+          account: a.username,
+          ...errorFields(e),
+        });
+      }
+      throw e;
+    }
+  }
+
   private async notesSync(settings: Settings, signal: AbortSignal): Promise<void> {
     const { store, dok, kfc } = this.d;
     const da = (await store.accounts("dok")).find((x) => !x.signedOut);
@@ -1126,10 +1147,8 @@ export class Engine {
       return;
     }
     await this.progress("Notes and tags");
-    const features: DokFeatures = {
-      ...dokFeaturesDefault,
-      ...(await store.meta<DokFeatures>(dokFeaturesKey)),
-    };
+    // Only what this run checks is recorded: an old refusal must not get a new time.
+    const features: DokFeatures = { ...dokFeaturesDefault };
     const baseKey = `notes.${da.id}.${ka.id}`;
     const base = (await store.meta<Record<string, NoteBase>>(baseKey)) ?? {};
     let dokIds = await store.siteIds("dok", da.id);
@@ -1154,9 +1173,7 @@ export class Engine {
         if (!(e instanceof AuthError)) {
           throw e;
         }
-        // A token that still names its user is fine: DoK refuses only the
-        // notes. A dead token throws here and signs the account out.
-        await dok.whoami(da.token, signal);
+        await this.refusedNotDead(da, signal);
         features.notes = false;
         copyNotes = false;
         this.say(
@@ -1186,6 +1203,7 @@ export class Engine {
         if (!(e instanceof AuthError)) {
           throw e;
         }
+        await this.refusedNotDead(da, signal);
         tagNames = null;
         features.tags = false;
         this.say(
