@@ -43,6 +43,17 @@ export interface AccountView {
   expected?: number | undefined;
 }
 
+/**
+ * What DoK lets the account do. DoK keeps notes and tags for Patreon tiers;
+ * false means that DoK refused it at the last sync.
+ */
+export interface DokFeatures {
+  notes: boolean;
+  tags: boolean;
+  /** The time of the check that found the refusal. The page forgets it after a week. */
+  at?: number;
+}
+
 /** The note precedence when a site keeps no edit time. */
 export type NotesWinner = "dok" | "kfc" | "none";
 
@@ -149,6 +160,13 @@ export interface State {
   lastReport: ErrorReport | null;
   /** Whether the person granted Amasser the access of each optional site. */
   access: Record<"mv" | "dok" | "tco", boolean>;
+  /** What DoK lets the account do: the page grays out the options that it refused. */
+  dokFeatures: DokFeatures;
+  /**
+   * The sites that a sync uses but that have no signed-in account yet. The
+   * page shows a row with a sign-in or allow button for each.
+   */
+  needsSignIn: ("dok" | "tco")[];
   /** Whether a keyforge.cards connect waits for the running sync: poll the state until it is false. */
   connecting: boolean;
 }

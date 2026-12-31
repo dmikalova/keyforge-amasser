@@ -1333,6 +1333,44 @@ describe("notes", () => {
     expect(r.net.count("POST", "https://decksofkeyforge.com/api/tags/secured")).toBe(1);
   });
 
+  it("records that DoK refused notes and tags and keeps the account signed in", async () => {
+    const r = rig();
+    await withSettings(r, (s) => {
+      s.notes.sync = true;
+      s.notes.tags = true;
+    });
+    await r.store.putAccount(account({ site: "dok", id: "amy" }));
+    await r.store.putAccount(account({ site: "kfc", id: "k1" }));
+    await r.store.addSiteIds("dok", "amy", { a: "1" });
+    r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+      json: { token: "acc", user: { id: "k1" } },
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({
+      json: { settings: null },
+    }));
+    r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
+    r.net.on("GET", "https://decksofkeyforge.com/api/users/secured/your-user", () => ({
+      json: { id: "amy", username: "amy" },
+    }));
+    r.net.on("GET", "https://decksofkeyforge.com/api/userdeck/secured/notes", () => ({
+      status: 403,
+      json: {},
+    }));
+    r.net.on("GET", "https://decksofkeyforge.com/api/tags/secured/my-tags", () => ({
+      status: 403,
+      json: {},
+    }));
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/notes", () => ({
+      json: { decks: [] },
+    }));
+    await run(r);
+    expect(await r.store.meta("dok.features")).toMatchObject({ notes: false, tags: false });
+    expect((await r.store.accounts("dok"))[0]?.signedOut).toBe(false);
+    const lines = (await r.store.log()).map((l) => l.text);
+    expect(lines.some((t) => t.startsWith("Notes: Decks of KeyForge refused"))).toBe(true);
+    expect(lines.some((t) => t.startsWith("Tags: Decks of KeyForge refused"))).toBe(true);
+  });
+
   it("reads the DoK notes once in each notes period for a scan", async () => {
     const r = rig();
     await withSettings(r, (s) => {
