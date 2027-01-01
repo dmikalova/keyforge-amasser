@@ -1992,20 +1992,92 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     await q.retryAll();
     await q.idle();
     expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
+  });
 
-    // A worker that stops while the deck waits: the next one reads the wait and goes on.
+  it("goes on after a worker restart: the second worker reads the stored wait and polls itself", async () => {
     const v = world((c) => created(c));
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let callsA = 0;
+    v.kfc.locate = async () => {
+      callsA++;
+      await gate;
+      return new Map();
+    };
     const a = v.make();
-    let n = 0;
-    v.kfc.locate = each(() => Promise.resolve(++n < 3 ? "unknown" : "ok"));
     await a.scan(codeN(2), add);
-    await new Promise((r) => setTimeout(r, 5));
-    const stored = v.kv.data["scan.queue"] as { wait?: unknown }[];
-    expect(stored.length).toBe(1);
+    await new Promise((r) => setTimeout(r, 20));
+    // The first worker is in its poll. Its stored item waits, and it has the next poll time.
+    expect(callsA).toBe(1);
+    const stored = v.kv.data["scan.queue"] as {
+      item: { status: string };
+      wait?: { tries: number };
+    }[];
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.item.status).toBe("waiting");
+    expect(stored[0]?.wait).toMatchObject({ tries: 0 });
+    // The second worker (a restart) polls with its own calls, and ends the wait.
+    let callsB = 0;
+    v.kfc.locate = each(() => {
+      callsB++;
+      return Promise.resolve("ok");
+    });
     const b = v.make();
     await b.load();
     await b.idle();
-    expect(b.queue()[0]?.status).toBe("owned");
+    expect(callsB).toBe(1);
+    expect(b.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
+    release();
+    await a.idle();
+  });
+
+  it("never writes the label again after an ok poll", async () => {
+    const w = world((c) => created(c));
+    let calls = 0;
+    w.kfc.locate = each(() => {
+      calls++;
+      return Promise.resolve(calls < 2 ? "unknown" : "ok");
+    });
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(calls).toBe(2);
+    // Later syncs, scans of other decks and restarts do not poll this deck again.
+    await q.sync();
+    w.advance(3_600_000);
+    await q.scan(codeN(2), add);
+    await q.idle();
+    const again = w.make();
+    await again.load();
+    await again.idle();
+    expect(calls).toBe(3);
+    expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
+  });
+
+  it("says that the deck is not loaded or cannot be claimed after 12 polls", async () => {
+    const w = world((c) => created(c));
+    w.kfc.locate = each(() => Promise.resolve("unknown"));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.message).toBe(
+      "Decks has not loaded this deck, or this account cannot claim it. Retry later",
+    );
+  });
+
+  it("slows the shared MV pace when the import gets a 429", async () => {
+    const { MvRateLimit } = await import("../src/sites/mv.ts");
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.load();
+    await q.paced(() => Promise.reject(new MvRateLimit(null))).catch(() => undefined);
+    expect(q.status().banner).toContain("Master Vault is slow");
+    // A scan that comes next waits the doubled gap before its register call.
+    const t0 = w.clock();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const reg = w.mvCalls.find((c) => c.kind === "register");
+    expect((reg?.at ?? 0) - t0).toBeGreaterThanOrEqual(10_000);
   });
 
   it("is done at once on a server without the locations route", async () => {
