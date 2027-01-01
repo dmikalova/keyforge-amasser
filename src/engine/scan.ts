@@ -3,7 +3,15 @@
  * checked here. No answer holds a token or a deck code.
  */
 import type { ScanQueue, ScanOpts, ScanSettings } from "../scan/queue.ts";
+import type { ScanAccountReader } from "../scan/account.ts";
 import type { ScanEngine, UnlinkedClone } from "./api.ts";
+
+const noAccount: ScanAccountReader = {
+  get: () => Promise.resolve({ scanAccount: null, scanAccountState: "unknown" }),
+  refresh: () => Promise.resolve({ scanAccount: null, scanAccountState: "unknown" }),
+  peek: () => ({ scanAccount: null, scanAccountState: "unknown" }),
+  clear: () => {},
+};
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
@@ -39,8 +47,14 @@ export const parseScanSettings = (v: unknown): ScanSettings => {
 export const desktopEngine = (
   q: ScanQueue,
   settings: { get(): Promise<ScanSettings>; set(s: ScanSettings): Promise<void> },
+  account: ScanAccountReader = noAccount,
 ): ScanEngine => ({
-  scan: async (t, opts) => q.scan(text(t, 2_000), parseOpts(opts)),
+  scan: async (t, opts) => {
+    const item = await q.scan(text(t, 2_000), parseOpts(opts));
+    // The queue starts: ask who the cookie is, without holding the scan.
+    void account.refresh().catch(() => undefined);
+    return item;
+  },
   // A worker that just started has not read its storage: wait for it.
   queue: async () => {
     await q.load();
@@ -52,8 +66,9 @@ export const desktopEngine = (
   dismiss: async (id) => q.dismiss(text(id, 32)),
   status: async () => {
     await q.load();
-    return q.status();
+    return { ...q.status(), ...(await account.get()) };
   },
+  refreshAccount: () => account.refresh(),
   linkClone: async (copyId, target) => {
     // The page sends any value: check it.
     const to: unknown = target;
@@ -80,5 +95,5 @@ export const desktopEngine = (
     }
     return settings.get();
   },
-  onChange: (cb) => q.onChange(cb),
+  onChange: (cb) => q.onChange((s) => cb({ ...s, ...account.peek() })),
 });

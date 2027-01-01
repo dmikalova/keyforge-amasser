@@ -139,6 +139,8 @@ export interface ScanDeps {
   settings(): Promise<ScanSettings>;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** Called when a call of MV answers 401: the account behind the cookie is not known any more. */
+  mvAuthFailed?(): void;
   /** The most time that a sync with kf.c takes, in ms (default 60 000). */
   syncBudgetMs?: number;
 }
@@ -1182,6 +1184,9 @@ export class ScanQueue {
         return true;
       }
       if (err instanceof AuthError) {
+        if (isMvAuth(err)) {
+          this.d.mvAuthFailed?.();
+        }
         return this.stop(
           e,
           isMvAuth(err) ? "Sign in to Master Vault again" : "Sign in to keyforge.cards again",

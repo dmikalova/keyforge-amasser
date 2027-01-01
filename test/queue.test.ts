@@ -2071,3 +2071,63 @@ describe("Kfc.locate", () => {
     ).rejects.toThrow("unexpected body");
   });
 });
+
+describe("the account of a scan on the status (T-295)", () => {
+  it("puts the account in the status, refreshes when a scan starts, and follows the cookie", async () => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    const { scanAccountReader } = await import("../src/scan/account.ts");
+    const w = world((c) => created(c));
+    let token = "t-ada";
+    let calls = 0;
+    const account = scanAccountReader({
+      access: () => Promise.resolve(true),
+      token: () => Promise.resolve(token),
+      whoami: (t) => {
+        calls++;
+        return Promise.resolve(
+          t === "t-ada" ? { id: "1", username: "ada" } : { id: "2", username: "bob" },
+        );
+      },
+      now: () => w.clock(),
+    });
+    const e = desktopEngine(
+      w.make(),
+      { get: () => Promise.resolve({ layout, fillGaps: false }), set: () => Promise.resolve() },
+      account,
+    );
+    expect(await e.status()).toMatchObject({
+      scanAccount: { id: "1", name: "ada" },
+      scanAccountState: "ok",
+      left: 0,
+    });
+    await e.scan(codeN(1), add);
+    await new Promise((r) => setTimeout(r, 10));
+    token = "t-bob";
+    expect(await e.status()).toMatchObject({
+      scanAccount: { name: "bob" },
+      scanAccountState: "ok",
+    });
+    expect(await e.refreshAccount()).toMatchObject({ scanAccount: { name: "bob" } });
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(JSON.stringify(await e.status())).not.toContain('t-bob"');
+  });
+
+  it("tells the account reader when MV answers a register with a 401", async () => {
+    const { AuthError } = await import("../src/http.ts");
+    const w = world(() => new AuthError(401, "https://www.keyforgegame.com/api/decks/v2/", null));
+    let failed = 0;
+    const q = new ScanQueue({
+      kv: w.kv,
+      mv: w.mv,
+      kfc: w.kfc,
+      token: () => Promise.resolve("tok"),
+      settings: () => Promise.resolve(w.settings),
+      mvAuthFailed: () => failed++,
+      now: w.clock,
+      sleep: () => Promise.resolve(),
+    });
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(failed).toBe(1);
+  });
+});

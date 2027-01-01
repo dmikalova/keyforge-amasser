@@ -5,7 +5,11 @@
  * or a deck code back: an answer holds the status, the hash prefix, the slot
  * and the deck ID only.
  */
+import type { ScanAccountInfo } from "../scan/account.ts";
 import type { Copy, QueueStatus, ScanItem, ScanOpts, ScanSettings } from "../scan/queue.ts";
+
+/** The status of the queue and the account that a scan registers to. */
+export type ScanStatus = QueueStatus & ScanAccountInfo;
 
 export type { QueueStatus, ScanItem, ScanOpts, ScanSettings };
 
@@ -21,11 +25,13 @@ export interface ScanEngine {
   dismissAll(): Promise<void>;
   dismiss(id: string): Promise<void>;
   /** The queue length, the time left, and the banner text. */
-  status(): Promise<QueueStatus>;
+  status(): Promise<ScanStatus>;
+  /** Ask MV again which account the cookie has (the page got the focus). */
+  refreshAccount(): Promise<ScanAccountInfo>;
   linkClone(copyId: string, to: { code: string } | { deckId: string }): Promise<void>;
   unlinkedClones(): Promise<UnlinkedClone[]>;
   /** The layout and the fill option. A call without an argument reads them. */
   scanSettings(next?: ScanSettings): Promise<ScanSettings>;
   /** OnChange calls cb when the queue changes. It returns the function that stops it. */
-  onChange(cb: (s: QueueStatus) => void): () => void;
+  onChange(cb: (s: ScanStatus) => void): () => void;
 }

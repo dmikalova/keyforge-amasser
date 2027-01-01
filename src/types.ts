@@ -126,6 +126,7 @@ export type Request =
   | { type: "SCAN_DISMISS"; id: string }
   | { type: "SCAN_DISMISS_ALL" }
   | { type: "SCAN_STATUS" }
+  | { type: "SCAN_REFRESH_ACCOUNT" }
   | { type: "SCAN_SETTINGS"; settings?: unknown }
   | { type: "IMPORT_ARCHIVIST_PARSE"; text: unknown; separator?: unknown }
   | { type: "IMPORT_ARCHIVIST_START"; text: unknown; separator?: unknown }
@@ -173,8 +174,10 @@ export interface State {
   needsSignIn: ("dok" | "tco")[];
   /** Whether a keyforge.cards connect waits for the running sync: poll the state until it is false. */
   connecting: boolean;
-  /** The Master Vault account that a scan registers to (no token), or null when none is signed in. */
+  /** The Master Vault account behind the cookie that a scan registers with now (no token), or null. */
   scanAccount: { id: string; name: string } | null;
+  /** Why scanAccount is null: no-access, signed-out or unknown; "ok" when it is set. */
+  scanAccountState: "ok" | "no-access" | "signed-out" | "unknown";
 }
 
 export const accountKey = (a: { site: Site; id: string }): string => `${a.site}:${a.id}`;

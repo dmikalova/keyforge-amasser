@@ -168,6 +168,13 @@ const keepAlive = async (ms: number): Promise<void> => {
   }
 };
 
+const scanAccount = scanAccountReader({
+  access: () => hasAccess("mv"),
+  token: () => engineMvToken(),
+  whoami: (token) => new Mv(f).whoami(token),
+  now: Date.now,
+});
+
 const scanQueue = new ScanQueue({
   kv: chrome.storage.local as unknown as KV,
   mv: new Mv(f),
@@ -184,6 +191,7 @@ const scanQueue = new ScanQueue({
   // Without site access for Master Vault, the queue waits and says so.
   token: async () => ((await hasAccess("mv")) ? engineMvToken() : null),
   settings: scanSettings,
+  mvAuthFailed: () => scanAccount.clear(),
   now: Date.now,
   sleep: keepAlive,
 });
@@ -197,10 +205,14 @@ const importQueue = new ImportQueue({
 });
 const importEngineApi = importEngine(importQueue);
 void importQueue.load();
-const scanEngine = desktopEngine(scanQueue, {
-  get: scanSettings,
-  set: (s) => store.setMeta("scanSettings", s),
-});
+const scanEngine = desktopEngine(
+  scanQueue,
+  {
+    get: scanSettings,
+    set: (s) => store.setMeta("scanSettings", s),
+  },
+  scanAccount,
+);
 // The pages of amasser.keyforge.cards get each change of the queue.
 scanEngine.onChange((status) => {
   void chrome.tabs.query({ url: `${amasserBase}/*` }).then((tabs) => {
@@ -449,12 +461,6 @@ const dokFeatures = async (): Promise<DokFeatures> => {
   return { notes: f.notes, tags: f.tags };
 };
 
-const scanAccount = scanAccountReader({
-  token: async () => ((await hasAccess("mv")) ? engineMvToken() : null),
-  accounts: () => store.accounts("mv"),
-  whoami: (token) => new Mv(f).whoami(token),
-});
-
 const state = async (): Promise<State> => {
   const settings = await store.settings();
   return {
@@ -481,7 +487,7 @@ const state = async (): Promise<State> => {
     lastReport: (await store.meta<ErrorReport>("lastReport")) ?? null,
     access: await accessAll(),
     connecting: await engine.connectPending(),
-    scanAccount: await scanAccount(),
+    ...(await scanAccount.get()),
   };
 };
 
@@ -660,6 +666,8 @@ const handle = async (r: Request): Promise<unknown> => {
     case "SCAN_DISMISS":
       await scanEngine.dismiss(r.id);
       return { ok: true };
+    case "SCAN_REFRESH_ACCOUNT":
+      return scanEngine.refreshAccount();
     case "SCAN_STATUS":
       return scanEngine.status();
     case "IMPORT_ARCHIVIST_PARSE":
