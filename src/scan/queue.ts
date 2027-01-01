@@ -448,6 +448,7 @@ export class ScanQueue {
 
   private async pollDecks(): Promise<void> {
     let limited = 0;
+    this.round = 0;
     for (;;) {
       const gen = this.gen;
       const waiting = this.entries.filter(
@@ -468,19 +469,14 @@ export class ScanQueue {
       if (gen !== this.gen) {
         continue;
       }
-      // One request for all the decks that are due (up to 200): the site limits the requests of an IP.
-      const due = waiting
-        .filter(
-          (x) =>
-            this.entries.includes(x) &&
-            x.item.status === "waiting" &&
-            (x.wait?.at ?? 0) <= this.d.now(),
-        )
-        .slice(0, 200);
+      // One shared timer: each tick asks for ALL the waiting decks (200 a request). Scans that come
+      // one by one would otherwise poll alone, and the site limits the requests of an IP.
+      const due = waiting.filter((x) => this.entries.includes(x) && x.item.status === "waiting");
       if (due.length === 0) {
         continue;
       }
       const limit = await this.pollBatch(due);
+      this.schedule();
       if (limit === null) {
         limited = 0;
       } else if (++limited >= 6) {
@@ -497,6 +493,22 @@ export class ScanQueue {
       }
     }
   }
+
+  // The next tick of the shared timer: 10 s, doubled for each tick of the loop, up to 5 min. The
+  // loop starts again at 10 s when it has nothing to wait for. A deck that comes later waits for the
+  // next tick, and still gets its 12 polls.
+  private schedule(): void {
+    const still = this.entries.filter((x) => x.wait !== undefined && x.item.status === "waiting");
+    this.round++;
+    this.nextPoll = this.d.now() + Math.min(decksWait.base * 2 ** (this.round - 1), decksWait.max);
+    for (const x of still) {
+      (x.wait as { at: number }).at = this.nextPoll;
+    }
+  }
+
+  /** The time of the next tick of the shared timer: a new deck waits for it, so that it joins a batch. */
+  private nextPoll = 0;
+  private round = 0;
 
   // One batch for the due decks. It returns null, or the wait of a 429 (0 when it has no Retry-After).
   private async pollBatch(due: Entry[]): Promise<number | null> {
@@ -555,8 +567,6 @@ export class ScanQueue {
         e.item.message =
           "Decks has not loaded this deck, or this account cannot claim it. Retry later";
         e.waited = true;
-      } else {
-        w.at = this.d.now() + Math.min(decksWait.base * 2 ** (w.tries - 1), decksWait.max);
       }
     }
     this.prune();
@@ -1369,7 +1379,7 @@ export class ScanQueue {
     if (fresh && status === "owned" && deckId !== null && label !== null && e.opts.fileAway) {
       e.item.status = "waiting";
       e.item.stage = "labelled";
-      e.wait = { tries: 0, at: this.d.now() };
+      e.wait = { tries: 0, at: Math.max(this.d.now(), this.nextPoll) };
       message = "Waiting for Decks to load this deck";
     }
     // A clone has no deck from its own scan: keep the deck that its copy already has.

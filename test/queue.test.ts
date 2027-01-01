@@ -130,10 +130,26 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       syncBudgetMs: 200,
       now: () => t,
       sleep: (ms) => {
+        if (virtual.on) {
+          return new Promise<void>((go) => virtual.timers.push({ at: t + ms, go }));
+        }
         t += ms;
         return Promise.resolve();
       },
     });
+  /** A virtual clock: a sleep waits until `drive` moves the time to it, so that loops interleave like in time. */
+  const virtual = { on: false, timers: [] as { at: number; go: () => void }[] };
+  const drive = async (until: () => boolean): Promise<void> => {
+    for (let guard = 0; !until() && guard < 100_000; guard++) {
+      // Let every loop reach its next sleep before the time moves.
+      await new Promise((r) => setTimeout(r, 3));
+      const next = virtual.timers.sort((a, b) => a.at - b.at).shift();
+      if (next !== undefined) {
+        t = Math.max(t, next.at);
+        next.go();
+      }
+    }
+  };
   const advance = (ms: number): void => {
     t += ms;
   };
@@ -150,6 +166,8 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
     settingsFail,
     settingsHold,
     advance,
+    virtual,
+    drive,
     kfc,
     mv,
     mvCalls,
@@ -2518,5 +2536,41 @@ describe("Kfc.locationTexts", () => {
       }));
     await expect(new Kfc(endless.fetch, Date.now, 1).locationTexts("r")).rejects.toThrow("more");
     expect(n).toBe(40);
+  });
+});
+
+describe("one shared timer for the waiting decks (review)", () => {
+  it("polls all the waiting decks on one timer: 50 scans 5 s apart make few requests", async () => {
+    const w = world((c) => created(c));
+    const sizes: number[] = [];
+    w.kfc.locate = async (items) => {
+      sizes.push(items.length);
+      return new Map(items.map((i) => [locKey(i.deckId), "unknown"] as const));
+    };
+    w.virtual.on = true;
+    const q = w.make();
+    for (let i = 1; i <= 50; i++) {
+      await q.scan(codeN(i), add);
+    }
+    await w.drive(
+      () => q.status().left === 0 && q.status().waiting === 0 && q.queue().length === 50,
+    );
+    // Each deck gets at most 12 polls, but every poll carries all the decks that wait.
+    expect(sizes.length).toBeLessThanOrEqual(30);
+    expect(Math.max(...sizes)).toBeGreaterThan(10);
+    expect(q.queue().every((i) => i.status === "error")).toBe(true);
+  });
+
+  it("asks a deck no more than 12 times", async () => {
+    const w = world((c) => created(c));
+    let polls = 0;
+    w.kfc.locate = async (items) => {
+      polls += items.length;
+      return new Map(items.map((i) => [locKey(i.deckId), "unknown"] as const));
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(polls).toBe(12);
   });
 });
