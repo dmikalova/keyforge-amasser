@@ -4,15 +4,16 @@
  * (at the MV pace, one call each 5 s), and writes the text to kf.c. It
  * registers nothing: a deck that kf.c does not know is skipped and listed.
  *
- * The job is stored after each step, so that a stop of the worker goes on.
- * A code stays in the storage only until its deck is found, and it is never
- * logged or returned: the status holds counts, the deck names (public) and
- * the Location texts.
+ * The job is stored, so that a stop of the worker goes on. A deck code stays
+ * in the storage only while its job runs and its deck is not found: it is
+ * deleted when the deck is found, and when the job ends or is cancelled or
+ * reset, in any state. A code is never logged or returned: the status holds
+ * counts, the deck names (public) and the Location texts.
  */
 import { AuthError, HttpError } from "../http.ts";
-import { type DeckRef, MvRateLimit } from "../sites/mv.ts";
-import type { LocateResult, LocationItem } from "../sites/kfc.ts";
 import { mvPace } from "../scan/queue.ts";
+import { type LocateResult, type LocationItem, locKey } from "../sites/kfc.ts";
+import { type DeckRef, deckName, MvRateLimit } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import {
   type ArchivistRow,
@@ -20,6 +21,7 @@ import {
   isSeparator,
   lastPerDeck,
   location,
+  locationProblem,
   parseArchivist,
   type Preview,
   type Separator,
@@ -34,18 +36,27 @@ const batch = 100;
 /** The failures of kf.c or the network that one step takes before the job stops. */
 const maxFails = 5;
 
+/** The most clones of one deck that kf.c keeps. */
+const maxClones = 50;
+
+/** The most that a stored job may weigh (JSON characters): the extension storage has about 10 MB. */
+export const maxStored = 3_000_000;
+
+/** The resolved codes that wait in memory before the job is stored again. */
+const saveEvery = 25;
+
 interface Item {
-  /** The position in the file: a later row wins. */
+  /** The line of the row in the file: a later row wins. */
   i: number;
   /** The deck code, until the deck is found. */
   c?: string;
-  /** The MV deck ID. */
+  /** The MV deck ID (lowercase UUID). */
   d?: string;
   /** The Location text. */
   l: string;
-  /** A clone: its own location field. */
-  k?: true;
-  /** The deck name of the file, for the list. */
+  /** The ordinal of a clone (1 to 50). Without it, the text is the main text of the deck. */
+  k?: number;
+  /** The deck name of the file, for the list (at most 60 characters). */
   n: string;
 }
 
@@ -79,7 +90,7 @@ export interface ImportStatus {
 
 export interface ImportDeps {
   kv: KV;
-  /** The MV call with the shared pace. */
+  /** The MV call with the shared pace (and the shared backoff on a 429). */
   paced<T>(fn: () => Promise<T>): Promise<T>;
   deckForCode(code: string): Promise<DeckRef | null>;
   locate(items: LocationItem[]): Promise<Map<string, LocateResult>>;
@@ -89,15 +100,28 @@ export interface ImportDeps {
 
 const listMax = 200;
 
-const seenKey = (x: Item): string => `${x.k === true ? "clone:" : ""}${x.d ?? ""}`;
+const seenKey = (x: Item): string => locKey(x.d ?? "", x.k);
+
+const none: ImportStatus = {
+  state: "none",
+  total: 0,
+  applied: 0,
+  pending: 0,
+  skipped: 0,
+  skippedList: [],
+  message: "",
+};
+
+type StartError = { ok: false; error: { line: number; message: string } };
 
 export class ImportQueue {
   private job: Job | null = null;
   private loaded: Promise<void> | null = null;
   private run: Promise<void> | null = null;
-  private wait: number = mvPace.base;
   /** The time of the last write to kf.c. */
   private flushed = Number.NEGATIVE_INFINITY;
+  /** The steps since the job was stored. */
+  private unsaved = 0;
 
   private readonly d: ImportDeps;
 
@@ -109,6 +133,10 @@ export class ImportQueue {
     this.loaded ??= (async () => {
       const got = (await this.d.kv.get([key]))[key] as Job | undefined;
       this.job = got !== undefined && Array.isArray(got.items) ? got : null;
+      // A job that is not running holds no code (an older build may have left some).
+      if (this.job !== null && this.job.state !== "running" && this.wipe(this.job)) {
+        await this.save().catch(() => undefined);
+      }
       this.kick();
     })();
     return this.loaded;
@@ -128,9 +156,7 @@ export class ImportQueue {
   async start(
     text: string,
     sep: Separator,
-  ): Promise<
-    { ok: true; status: ImportStatus } | { ok: false; error: { line: number; message: string } }
-  > {
+  ): Promise<{ ok: true; status: ImportStatus } | StartError> {
     await this.load();
     if (!isSeparator(sep)) {
       throw new Error("bad request");
@@ -140,9 +166,29 @@ export class ImportQueue {
       return { ok: false, error: r.error };
     }
     const job = this.make(r.rows, sep);
+    if (JSON.stringify(job).length > maxStored) {
+      return {
+        ok: false,
+        error: { line: 0, message: "this file has too many decks for one import: split it" },
+      };
+    }
+    // Store the job first: a full storage is a failed start, and the old job stays.
+    const before = this.job;
     this.job = job;
+    try {
+      await this.save();
+    } catch {
+      this.job = before;
+      return {
+        ok: false,
+        error: {
+          line: 0,
+          message: "there is not enough room in the browser storage for this import",
+        },
+      };
+    }
     this.flushed = Number.NEGATIVE_INFINITY;
-    await this.save();
+    this.unsaved = 0;
     this.kick();
     return { ok: true, status: this.status() };
   }
@@ -159,19 +205,46 @@ export class ImportQueue {
       skippedCount: 0,
       message: "",
     };
-    for (const row of rows.filter((x) => identity(x) === "" || location(x, sep) === "")) {
-      this.skip(job, row.deckName, location(row, sep), "Row without a deck or a location");
+    const usable: ArchivistRow[] = [];
+    for (const row of rows) {
+      if (identity(row) === "" || location(row, sep) === "") {
+        this.skip(
+          job,
+          row.deckName,
+          location(row, sep),
+          row.badId ? "The deck ID is not a UUID" : "Row without a deck or a location",
+        );
+      } else {
+        usable.push(row);
+      }
     }
-    const usable = rows.filter((x) => identity(x) !== "" && location(x, sep) !== "");
+    const clones = new Map<string, number>();
     for (const row of lastPerDeck(usable)) {
-      const item: Item = { i: rows.indexOf(row), l: location(row, sep), n: row.deckName };
+      const text = location(row, sep);
+      const problem = locationProblem(text);
+      if (problem !== null) {
+        this.skip(job, row.deckName, text, problem);
+        continue;
+      }
+      // The line of the row carries the order: no search of the rows.
+      const item: Item = { i: row.line, l: text, n: (deckName(row.deckName) ?? "").slice(0, 60) };
+      if (row.clone) {
+        if (row.deckId === "") {
+          this.skip(job, row.deckName, text, "A clone without its original deck");
+          continue;
+        }
+        const n = (clones.get(row.deckId) ?? 0) + 1;
+        clones.set(row.deckId, n);
+        if (n > maxClones) {
+          this.skip(job, row.deckName, text, `More than ${maxClones} clones of one deck`);
+          continue;
+        }
+        item.k = n;
+      }
       if (row.deckId !== "") {
         item.d = row.deckId;
       } else {
         item.c = row.code;
-      }
-      if (row.clone) {
-        item.k = true;
       }
       job.items.push(item);
     }
@@ -184,22 +257,14 @@ export class ImportQueue {
   private skip(job: Job, name: string, loc: string, reason: string): void {
     job.skippedCount++;
     if (job.skipped.length < listMax) {
-      job.skipped.push({ name: name.slice(0, 120), location: loc, reason });
+      job.skipped.push({ name: (deckName(name) ?? "").slice(0, 60), location: loc, reason });
     }
   }
 
   status(): ImportStatus {
     const j = this.job;
     if (j === null) {
-      return {
-        state: "none",
-        total: 0,
-        applied: 0,
-        pending: 0,
-        skipped: 0,
-        skippedList: [],
-        message: "",
-      };
+      return none;
     }
     return {
       state: j.state,
@@ -217,18 +282,49 @@ export class ImportQueue {
     return this.status();
   }
 
-  /** Cancel stops the job and drops the codes that it still holds. */
+  /**
+   * Wipe deletes the deck codes of a job. A code-only deck that was not found
+   * cannot go on without its code: it is dropped with a reason. It returns
+   * whether anything changed.
+   */
+  private wipe(job: Job): boolean {
+    let changed = false;
+    for (const it of [...job.items]) {
+      if (it.c !== undefined) {
+        delete it.c;
+        changed = true;
+      }
+      if (it.d === undefined) {
+        job.items = job.items.filter((x) => x !== it);
+        this.skip(job, it.n, it.l, "Not found before the import stopped");
+      }
+    }
+    return changed;
+  }
+
+  /** Cancel stops the job and deletes the codes that it holds, in any state. */
   async cancel(): Promise<ImportStatus> {
     await this.load();
-    if (this.job?.state === "running") {
-      this.job.state = "cancelled";
-      this.job.message = "Cancelled";
-      for (const it of this.job.items) {
-        delete it.c;
+    const job = this.job;
+    if (job !== null) {
+      if (job.state === "running") {
+        job.state = "cancelled";
+        job.message = "Cancelled";
+      }
+      this.wipe(job);
+      if (job.state === "cancelled") {
+        job.items = [];
       }
       await this.save();
     }
     return this.status();
+  }
+
+  /** Reset forgets the job and its codes (Reset all data, and a removed account). */
+  async reset(): Promise<void> {
+    await this.load();
+    this.job = null;
+    await this.d.kv.remove([key]);
   }
 
   async idle(): Promise<void> {
@@ -238,6 +334,7 @@ export class ImportQueue {
   }
 
   private async save(): Promise<void> {
+    this.unsaved = 0;
     if (this.job === null) {
       await this.d.kv.remove([key]);
     } else {
@@ -253,13 +350,13 @@ export class ImportQueue {
     this.run = this.go(job)
       .catch(async () => {
         if (this.job === job && job.state === "running") {
-          job.state = "error";
-          job.message = "The import stopped: the storage or keyforge.cards failed";
-          await this.save().catch(() => undefined);
+          await this.stop(job, "error", "The import stopped: the storage or keyforge.cards failed");
         }
       })
       .finally(() => {
         this.run = null;
+        // A job that started while the last step was on its way (after a cancel) runs now.
+        this.kick();
       });
   }
 
@@ -275,24 +372,21 @@ export class ImportQueue {
         await this.save();
         return;
       }
-      const lone = job.items.find((x) => x.d === undefined && x.k === true);
+      const lone = job.items.find((x) => x.d === undefined && x.c === undefined);
       if (lone !== undefined) {
-        this.drop(job, lone, "A clone without its original deck");
+        this.drop(job, lone, "No deck code");
         continue;
       }
       const ready = job.items.filter((x) => x.d !== undefined);
       const open = job.items.find((x) => x.d === undefined);
       // The site limits the requests of an IP: write whole batches. A batch goes when it is full,
       // when no code waits to be found, or when the last write is a minute old.
-      const first = ready[0];
       if (
-        first !== undefined &&
+        ready.length > 0 &&
         (ready.length >= batch || open === undefined || this.d.now() - this.flushed >= 60_000)
       ) {
-        const clone = first.k === true;
-        const group = ready.filter((x) => (x.k === true) === clone).slice(0, batch);
         this.flushed = this.d.now();
-        if (!(await this.write(job, group, clone))) {
+        if (!(await this.write(job, ready.slice(0, batch)))) {
           return;
         }
       } else if (open !== undefined) {
@@ -317,26 +411,30 @@ export class ImportQueue {
     }
     for (let tries = 0; this.live(job);) {
       try {
+        // The shared pace slows down on a 429 for the scans too.
         const ref = await this.d.paced(() => this.d.deckForCode(code));
         if (!this.live(job)) {
           return false;
         }
-        this.wait = mvPace.base;
         delete it.c;
         if (ref === null) {
           this.drop(job, it, "Master Vault does not know this code");
         } else {
-          it.d = ref.id;
+          it.d = ref.id.toLowerCase();
         }
-        await this.save();
+        // Not stored at each step: a restart finds the code again, and the next store has it gone.
+        if (++this.unsaved >= saveEvery) {
+          await this.save();
+        }
         return true;
       } catch (e) {
+        if (e instanceof AuthError) {
+          return this.stop(job, "error", "Sign in to Master Vault again");
+        }
         if (e instanceof MvRateLimit) {
-          this.wait = Math.min(Math.max(this.wait * 2, e.retryAfterMs ?? 0), mvPace.max);
           if (++tries >= mvPace.tries429) {
             return this.stop(job, "error", "Master Vault is busy. Try again later");
           }
-          await this.d.sleep(this.wait);
         } else if (++tries >= maxFails) {
           return this.stop(job, "error", "Could not reach Master Vault");
         } else {
@@ -347,17 +445,62 @@ export class ImportQueue {
     return false;
   }
 
+  /** Stop ends the job, and deletes the codes that it holds. */
   private async stop(job: Job, state: ImportState, message: string): Promise<boolean> {
     if (this.job === job && job.state === "running") {
       job.state = state;
       job.message = message;
-      await this.save();
+      this.wipe(job);
+      await this.save().catch(() => undefined);
+    }
+    return false;
+  }
+
+  // Send the items. A batch that the server refuses (400) is split until the item that it refuses
+  // is alone: it is marked invalid and the rest goes on. It returns false when the job stops.
+  private async put(job: Job, items: LocationItem[]): Promise<Map<string, LocateResult> | false> {
+    let limited = 0;
+    for (let fails = 0; this.live(job);) {
+      try {
+        return await this.d.locate(items);
+      } catch (e) {
+        if (e instanceof AuthError) {
+          await this.stop(job, "error", "Sign in to keyforge.cards again");
+          return false;
+        }
+        if (e instanceof HttpError && (e.status === 400 || e.status === 413 || e.status === 422)) {
+          if (items.length === 1) {
+            const only = items[0] as LocationItem;
+            return new Map([[locKey(only.deckId, only.clone), "invalid"]]);
+          }
+          const mid = Math.ceil(items.length / 2);
+          const a = await this.put(job, items.slice(0, mid));
+          const b = a === false ? false : await this.put(job, items.slice(mid));
+          return a === false || b === false ? false : new Map([...a, ...b]);
+        }
+        if (e instanceof HttpError && e.status === 429) {
+          // Honour Retry-After; a 429 is not a failure, but repeated ones may end in a ban: stop.
+          if (++limited >= 6) {
+            await this.stop(job, "error", "keyforge.cards is busy. Try again later");
+            return false;
+          }
+          await this.d.sleep(
+            Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
+          );
+          continue;
+        }
+        if (++fails >= maxFails) {
+          await this.stop(job, "error", "Could not reach keyforge.cards");
+          return false;
+        }
+        await this.d.sleep(10_000 * fails);
+      }
     }
     return false;
   }
 
   // Write the texts. It returns false when the job stops.
-  private async write(job: Job, group: Item[], clone: boolean): Promise<boolean> {
+  private async write(job: Job, group: Item[]): Promise<boolean> {
     // A later row of the same deck (found by a code) wins over an earlier one.
     const send = group.filter((x) => {
       const later = (job.seen[seenKey(x)] ?? -1) > x.i;
@@ -367,51 +510,26 @@ export class ImportQueue {
       return !later;
     });
     let results = new Map<string, LocateResult>();
-    let limited = 0;
-    for (let fails = 0; send.length > 0;) {
-      try {
-        const items: LocationItem[] = send.map((x) => ({
+    if (send.length > 0) {
+      const got = await this.put(
+        job,
+        send.map((x) => ({
           deckId: x.d as string,
           location: x.l,
-          ...(clone ? { clone: true } : {}),
-        }));
-        results = await this.d.locate(items);
-        break;
-      } catch (e) {
-        if (e instanceof AuthError) {
-          return this.stop(job, "error", "Sign in to keyforge.cards again");
-        }
-        if (e instanceof HttpError && e.status === 429) {
-          // Honour Retry-After; a 429 is not a failure, but repeated ones may end in a ban: stop.
-          if (++limited >= 6) {
-            return this.stop(job, "error", "keyforge.cards is busy. Try again later");
-          }
-          await this.d.sleep(
-            Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
-          );
-          if (!this.live(job)) {
-            return false;
-          }
-          continue;
-        }
-        if (++fails >= maxFails) {
-          return this.stop(job, "error", "Could not reach keyforge.cards");
-        }
-        await this.d.sleep(10_000 * fails);
-      }
-      if (!this.live(job)) {
+          ...(x.k === undefined ? {} : { clone: x.k }),
+        })),
+      );
+      if (got === false || !this.live(job)) {
         return false;
       }
+      results = got;
     }
-    if (!this.live(job)) {
-      return false;
-    }
-    if (send.some((x) => results.get(x.d as string) === "unsupported")) {
+    if (send.some((x) => results.get(seenKey(x)) === "unsupported")) {
       // The server has no route for the text yet: the decks stay staged.
       return this.stop(job, "needs-newer", "Needs a newer Decks: the texts wait on this device");
     }
     for (const x of send) {
-      const res = results.get(x.d as string);
+      const res = results.get(seenKey(x));
       if (res === "ok") {
         job.items = job.items.filter((y) => y !== x);
         job.applied++;
@@ -419,7 +537,7 @@ export class ImportQueue {
       } else if (res === "unknown") {
         this.drop(job, x, "Not in your collection on keyforge.cards");
       } else if (res === "invalid") {
-        this.drop(job, x, "keyforge.cards did not take this text");
+        this.drop(job, x, "keyforge.cards refused this text or deck ID");
       } else {
         this.drop(job, x, "keyforge.cards did not take this text");
       }

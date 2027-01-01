@@ -15,8 +15,8 @@ export const limits = {
   bytes: 5 * 1024 * 1024,
   rows: 50_000,
   cell: 200,
-  /** The longest Location text. */
-  location: 64,
+  /** The longest Location text, in characters (keyforge.cards takes 32). */
+  location: 32,
 } as const;
 
 export type Separator = "none" | "space" | "dash";
@@ -34,8 +34,10 @@ export interface ArchivistRow {
   position: string;
   deckName: string;
   code: string;
-  /** The MV deck ID: mv_id, else deck_uuid. Empty when the row has neither. */
+  /** The MV deck ID as a lowercase UUID: mv_id, else deck_uuid. Empty when the row has neither. */
   deckId: string;
+  /** True when the row has an ID column with text that is not a UUID. */
+  badId: boolean;
   clone: boolean;
 }
 
@@ -141,6 +143,8 @@ function records(text: string): { lines: { line: number; cells: string[] }[] } |
 const bytes = (t: string): number =>
   t.length * 3 <= limits.bytes ? 0 : new TextEncoder().encode(t).length;
 
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 const yes = (v: string): boolean => ["1", "true", "yes", "y", "t"].includes(v.trim().toLowerCase());
 
 /** Parse reads the file. A bad file gives an error with the line, never a throw. */
@@ -186,13 +190,16 @@ export function parseArchivist(input: string): { rows: ArchivistRow[] } | { erro
     }
     const get = (n: (typeof columns)[number]): string => (cells[at(n)] ?? "").trim();
     const code = get("deck_code");
+    const ids = [get("mv_id"), get("deck_uuid")];
+    const deckId = ids.map((x) => x.toLowerCase()).find((x) => uuid.test(x)) ?? "";
     rows.push({
       line,
       label: get("label"),
       position: get("position"),
       deckName: get("deck_name"),
       code,
-      deckId: get("mv_id") || get("deck_uuid"),
+      deckId,
+      badId: deckId === "" && ids.some((x) => x !== ""),
       clone: yes(get("is_clone")) || /^c-/i.test(code),
     });
   }
@@ -201,16 +208,45 @@ export function parseArchivist(input: string): { rows: ArchivistRow[] } | { erro
 
 /** Location joins the label and the position as given. A blank part is left out. */
 export const location = (r: { label: string; position: string }, sep: Separator): string =>
-  [r.label, r.position]
-    .filter((x) => x !== "")
-    .join(joiners[sep])
-    .slice(0, limits.location);
+  [r.label, r.position].filter((x) => x !== "").join(joiners[sep]);
 
-/** The identity of a deck in the file, or "" for a row that has none. */
+// Control characters, and the zero-width and bidi characters that change how a text reads.
+// eslint-disable-next-line no-control-regex
+const hidden =
+  /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+/** LocationProblem says why keyforge.cards would refuse a text, or returns null. */
+export const locationProblem = (text: string): string | null => {
+  if (text === "") {
+    return "The location is empty";
+  }
+  let runes = 0;
+  for (const _ of text) {
+    runes++;
+  }
+  if (runes > limits.location) {
+    return `The location is longer than ${limits.location} characters`;
+  }
+  if (hidden.test(text)) {
+    return "The location has control or hidden characters";
+  }
+  return null;
+};
+
+/**
+ * The identity of a deck in the file, or "" for a row that has none. A clone
+ * of a code is one clone whatever the row count; a clone without a code is
+ * one clone for each row (the file has no other way to tell them apart).
+ */
 export const identity = (r: ArchivistRow): string => {
-  const base =
-    r.deckId !== "" ? `id:${r.deckId}` : r.code !== "" ? `code:${r.code.toUpperCase()}` : "";
-  return base === "" ? "" : (r.clone ? "clone:" : "") + base;
+  if (r.clone) {
+    return r.code !== ""
+      ? `clone:code:${r.code.toUpperCase()}`
+      : r.deckId !== ""
+        ? `clone:row:${r.line}`
+        : "";
+  }
+  return r.deckId !== "" ? `id:${r.deckId}` : r.code !== "" ? `code:${r.code.toUpperCase()}` : "";
 };
 
 /** LastPerDeck keeps the last row of each deck (the file is oldest first): a deck scanned again moved. */
@@ -233,8 +269,23 @@ export interface Preview {
   byCode: number;
   /** Rows without a deck identity or without a label and position. */
   unusable: number;
-  first: { label: string; position: string; deckName: string; location: string }[];
+  /** Rows whose text keyforge.cards would refuse (over 32 characters, or control characters). */
+  invalid: number;
+  /** The import writes the text of every listed deck over the text that it has, also a text that the person edited. */
+  overwrites: true;
+  notice: string;
+  first: {
+    label: string;
+    position: string;
+    deckName: string;
+    location: string;
+    /** Why this text cannot be written, or "". */
+    problem: string;
+  }[];
 }
+
+export const overwriteNotice =
+  "The import overwrites the Location text of every deck in the file, also a text that you edited by hand.";
 
 /** Summary is what the page shows before the import: counts and five rows, no codes. */
 export function summary(rows: ArchivistRow[], sep: Separator): Preview {
@@ -243,13 +294,20 @@ export function summary(rows: ArchivistRow[], sep: Separator): Preview {
     rows: rows.length,
     decks: decks.length,
     clones: decks.filter((r) => r.clone).length,
-    byCode: decks.filter((r) => r.deckId === "").length,
+    byCode: decks.filter((r) => r.deckId === "" && !r.clone).length,
     unusable: rows.filter((r) => identity(r) === "" || location(r, sep) === "").length,
+    invalid: decks.filter((r) => {
+      const t = location(r, sep);
+      return t !== "" && locationProblem(t) !== null;
+    }).length,
+    overwrites: true,
+    notice: overwriteNotice,
     first: rows.slice(0, 5).map((r) => ({
       label: r.label,
       position: r.position,
       deckName: r.deckName,
       location: location(r, sep),
+      problem: locationProblem(location(r, sep)) ?? "",
     })),
   };
 }

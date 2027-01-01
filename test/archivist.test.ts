@@ -11,6 +11,7 @@ import {
 
 const head =
   "scanned_at,label,position,deck_name,deck_id,deck_code,deck_uuid,mv_id,set_id,is_clone,name_source";
+const u = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const row = (o: Partial<Record<string, string>> = {}): string =>
   [
     o["at"] ?? "2024-01-01T00:00:00Z",
@@ -36,10 +37,10 @@ const ok = (t: string): ArchivistRow[] => {
 
 describe("the Archivist CSV parser", () => {
   it("reads rows with CRLF, and puts the label and the position in the Location text", () => {
-    const rows = ok(file(row({ mv: "m1" }), row({ label: "C2", position: "3", uuid: "u2" })));
+    const rows = ok(file(row({ mv: u(1) }), row({ label: "C2", position: "3", uuid: u(3) })));
     expect(rows.map((r) => [r.label, r.position, r.deckId])).toEqual([
-      ["C1", "24", "m1"],
-      ["C2", "3", "u2"],
+      ["C1", "24", u(1)],
+      ["C2", "3", u(3)],
     ]);
     expect(location(rows[0] as ArchivistRow, "space")).toBe("C1 24");
     expect(location(rows[0] as ArchivistRow, "dash")).toBe("C1-24");
@@ -48,7 +49,7 @@ describe("the Archivist CSV parser", () => {
   });
 
   it("reads quoted commas, doubled quotes and newlines, and a BOM and LF ends", () => {
-    const text = `\ufeff${head}\n2024,B,"1,2","Say ""hi""\nthere",,,,m1,,false,mv\n`;
+    const text = `\ufeff${head}\n2024,B,"1,2","Say ""hi""\nthere",,,,${u(1)},,false,mv\n`;
     const [r] = ok(text);
     expect(r?.position).toBe("1,2");
     expect(r?.deckName).toBe('Say "hi"\nthere');
@@ -58,9 +59,9 @@ describe("the Archivist CSV parser", () => {
   it("keeps the last row of a deck: a deck scanned again moved", () => {
     const rows = ok(
       file(
-        row({ mv: "m1", label: "A", position: "1" }),
-        row({ mv: "m2", label: "A", position: "2" }),
-        row({ mv: "m1", label: "Z", position: "9" }),
+        row({ mv: u(1), label: "A", position: "1" }),
+        row({ mv: u(2), label: "A", position: "2" }),
+        row({ mv: u(1), label: "Z", position: "9" }),
         row({ code: "abc", label: "Q", position: "1" }),
         row({ code: "ABC", label: "Q", position: "2" }),
       ),
@@ -71,10 +72,10 @@ describe("the Archivist CSV parser", () => {
 
   it("sees a clone by the flag or by the C- code, and counts it apart", () => {
     const rows = ok(
-      file(row({ mv: "m1", clone: "true" }), row({ code: "C-XYZ" }), row({ mv: "m2" })),
+      file(row({ mv: u(1), clone: "true" }), row({ code: "C-XYZ" }), row({ mv: u(2) })),
     );
     expect(rows.map((r) => r.clone)).toEqual([true, true, false]);
-    expect(summary(rows, "space")).toMatchObject({ rows: 3, decks: 3, clones: 2, byCode: 1 });
+    expect(summary(rows, "space")).toMatchObject({ rows: 3, decks: 3, clones: 2, byCode: 0 });
   });
 
   it("summarises with five rows and no code", () => {
@@ -88,6 +89,7 @@ describe("the Archivist CSV parser", () => {
       position: "2",
       deckName: "A Deck",
       location: "C1-2",
+      problem: "",
     });
     expect(JSON.stringify(s)).not.toContain("code");
   });
@@ -97,11 +99,11 @@ describe("the Archivist CSV parser", () => {
       ["", 1, "empty"],
       [`a,b\n1,2\n`, 1, 'no "label"'],
       [`label,position\n1,2\n`, 1, "no deck_code"],
-      [file(row({ mv: "m" }), "only,three,cells"), 3, "3 cells"],
+      [file(row({ mv: u(9) }), "only,three,cells"), 3, "3 cells"],
       [`${head}\n2024,B,1,"open\nline,,,,,,,,\n`, 2, "not closed"],
       [`${head}\n2024,B,1,ab"c,,,,m,,false,mv\n`, 2, "quote inside"],
       [`${head}\n2024,B,1,"ab"c,,,,m,,false,mv\n`, 2, "after a closing quote"],
-      [file(row({ mv: "m", name: "x".repeat(limits.cell + 1) })), 2, "longer than"],
+      [file(row({ mv: u(9), name: "x".repeat(limits.cell + 1) })), 2, "longer than"],
     ];
     for (const [text, line, message] of cases) {
       const r = parseArchivist(text);
@@ -118,12 +120,12 @@ describe("the Archivist CSV parser", () => {
     const multibyte = parseArchivist("é".repeat(limits.bytes / 2 + 1));
     expect(multibyte).toHaveProperty("error");
     const many = parseArchivist(
-      file(...Array.from({ length: limits.rows + 1 }, () => row({ mv: "m" }))),
+      file(...Array.from({ length: limits.rows + 1 }, () => row({ mv: u(9) }))),
     );
     expect(many).toMatchObject({
       error: { message: expect.stringContaining("more than 50000 rows") },
     });
-    expect(ok(file(...Array.from({ length: limits.rows }, () => row({ mv: "m" }))))).toHaveLength(
+    expect(ok(file(...Array.from({ length: limits.rows }, () => row({ mv: u(9) }))))).toHaveLength(
       limits.rows,
     );
   });

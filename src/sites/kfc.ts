@@ -64,9 +64,39 @@ const parseCopy = (c: unknown): Copy => {
 /** One Location text to write: the deck, and the label that the slot made. */
 export interface LocationItem {
   deckId: string;
+  /** At most 32 characters, one line. */
   location: string;
-  clone?: boolean;
+  /** The ordinal of a clone, 1 to 50. Without it, the item is the main text of the deck. */
+  clone?: number;
 }
+
+/** The key of an item in the answer of locate: the lowercase deck ID, and #n for a clone. */
+export const locKey = (deckId: string, clone?: number): string =>
+  `${deckId.toLowerCase()}${clone === undefined || clone === 0 ? "" : `#${clone}`}`;
+
+/** The most bytes of the items of one request: the server takes 64 KB with the rest of the body. */
+export const maxLocationBytes = 56 * 1024;
+
+/** Batches cuts the items into requests of at most 200 items and 56 KB. */
+export const locationBatches = (items: LocationItem[]): LocationItem[][] => {
+  const out: LocationItem[][] = [];
+  let cur: LocationItem[] = [];
+  let size = 0;
+  for (const it of items) {
+    const n = new TextEncoder().encode(JSON.stringify(it)).length + 1;
+    if (cur.length > 0 && (cur.length >= maxLocations || size + n > maxLocationBytes)) {
+      out.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(it);
+    size += n;
+  }
+  if (cur.length > 0) {
+    out.push(cur);
+  }
+  return out;
+};
 
 /** The answer for one deck: ok, unknown (kf.c has no such claimed deck), unsupported (no route) or error. */
 export type LocateResult = "ok" | "unknown" | "invalid" | "unsupported" | "error";
@@ -256,11 +286,11 @@ export class Kfc {
     signal?: AbortSignal,
   ): Promise<Map<string, LocateResult>> {
     const out = new Map<string, LocateResult>();
-    if (items.length > maxLocations) {
+    const parts = locationBatches(items);
+    if (parts.length > 1) {
       // The site limits the requests of an IP: send whole batches, never one each.
-      for (let i = 0; i < items.length; i += maxLocations) {
-        const part = await this.locate(refresh, items.slice(i, i + maxLocations), signal);
-        for (const [k, v] of part) {
+      for (const part of parts) {
+        for (const [k, v] of await this.locate(refresh, part, signal)) {
           out.set(k, v);
         }
       }
@@ -273,7 +303,7 @@ export class Kfc {
     } catch (e) {
       if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
         for (const i of items) {
-          out.set(i.deckId, "unsupported");
+          out.set(locKey(i.deckId, i.clone), "unsupported");
         }
         return out;
       }
@@ -283,21 +313,26 @@ export class Kfc {
     if (!Array.isArray(list)) {
       throw new Error("kf.c answered the locations with an unexpected body");
     }
-    for (const x of list) {
-      const o = obj(x);
-      const id = str(o["deckId"]);
-      const res = str(o["result"] ?? o["status"]);
-      if (id !== "") {
-        out.set(
-          id,
-          res === "unknown"
-            ? "unknown"
-            : res === "ok"
-              ? "ok"
-              : res === "invalid"
-                ? "invalid"
-                : "error",
-        );
+    const word = (v: unknown): LocateResult => {
+      const res = str(obj(v)["result"] ?? obj(v)["status"]);
+      return res === "unknown"
+        ? "unknown"
+        : res === "ok"
+          ? "ok"
+          : res === "invalid"
+            ? "invalid"
+            : "error";
+    };
+    // The answer has one result for each item, in the order of the request.
+    if (list.length === items.length) {
+      items.forEach((it, i) => out.set(locKey(it.deckId, it.clone), word(list[i])));
+    } else {
+      for (const x of list) {
+        const id = str(obj(x)["deckId"]);
+        const clone = obj(x)["clone"];
+        if (id !== "") {
+          out.set(locKey(id, typeof clone === "number" ? clone : undefined), word(x));
+        }
       }
     }
     return out;

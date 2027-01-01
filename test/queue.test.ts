@@ -11,6 +11,7 @@ import {
   ScanQueue,
   type ScanSettings,
 } from "../src/scan/queue.ts";
+import { locKey } from "../src/sites/kfc.ts";
 import type { RegisterResult } from "../src/sites/mv.ts";
 import { MemoryKV } from "./fakes.ts";
 
@@ -1922,7 +1923,9 @@ const each =
   (f: (id: string, text: string) => Promise<Loc>) =>
   async (items: { deckId: string; location: string }[]): Promise<Map<string, Loc>> =>
     new Map(
-      await Promise.all(items.map(async (i) => [i.deckId, await f(i.deckId, i.location)] as const)),
+      await Promise.all(
+        items.map(async (i) => [locKey(i.deckId), await f(i.deckId, i.location)] as const),
+      ),
     );
 
 describe("a new deck is done when Decks has it (T-294)", () => {
@@ -2152,7 +2155,7 @@ describe("the limits of kf.c on the waiting polls (decks 21e5375)", () => {
       sizes.push(items.length);
       await gate;
       open = true;
-      return new Map(items.map((i) => [i.deckId, "ok"] as const));
+      return new Map(items.map((i) => [locKey(i.deckId), "ok"] as const));
     };
     const q = w.make();
     for (let i = 1; i <= 6; i++) {
@@ -2180,7 +2183,7 @@ describe("the limits of kf.c on the waiting polls (decks 21e5375)", () => {
         e.retryAfterMs = n === 1 ? 90_000 : 0;
         return Promise.reject(e);
       }
-      return Promise.resolve(new Map(items.map((i) => [i.deckId, "unknown"] as const)));
+      return Promise.resolve(new Map(items.map((i) => [locKey(i.deckId), "unknown"] as const)));
     };
     const q = w.make();
     await q.scan(codeN(1), add);
@@ -2211,7 +2214,8 @@ describe("the limits of kf.c on the waiting polls (decks 21e5375)", () => {
 
   it("ends a deck with invalid text as an error, not a poll forever", async () => {
     const w = world((c) => created(c));
-    w.kfc.locate = async (items) => new Map(items.map((i) => [i.deckId, "invalid"] as const));
+    w.kfc.locate = async (items) =>
+      new Map(items.map((i) => [locKey(i.deckId), "invalid"] as const));
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();

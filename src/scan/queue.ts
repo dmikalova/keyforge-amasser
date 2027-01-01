@@ -9,6 +9,7 @@
  * deck is registered. kf.c gets the hash of a code, never the code.
  */
 import { AuthError, HttpError } from "../http.ts";
+import { locKey } from "../sites/kfc.ts";
 import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import { codeHash, parseScan } from "./code.ts";
@@ -511,7 +512,7 @@ export class ScanQueue {
       }
       if (limit === null) {
         for (const r of rows) {
-          settle.push({ e: r.e, result: results.get(r.deckId) ?? "error" });
+          settle.push({ e: r.e, result: results.get(locKey(r.deckId)) ?? "error" });
         }
       }
     }
@@ -537,7 +538,8 @@ export class ScanQueue {
         delete e.wait;
         e.item.status = "error";
         e.item.stage = "waiting";
-        e.item.message = "Decks has not loaded this deck yet. Retry later";
+        e.item.message =
+          "Decks has not loaded this deck, or this account cannot claim it. Retry later";
         e.waited = true;
       } else {
         w.at = this.d.now() + Math.min(decksWait.base * 2 ** (w.tries - 1), decksWait.max);
@@ -1126,8 +1128,18 @@ export class ScanQueue {
   private mvLock: Promise<unknown> = Promise.resolve();
 
   /** Paced runs an MV call at the shared pace, for the import of the Archivist file. */
-  paced<T>(fn: () => Promise<T>): Promise<T> {
-    return this.mvCall(fn);
+  async paced<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      const r = await this.mvCall(fn);
+      this.fast();
+      return r;
+    } catch (e) {
+      // A 429 slows the scans too: one pace for every call of MV.
+      if (e instanceof MvRateLimit) {
+        this.slow(e.retryAfterMs);
+      }
+      throw e;
+    }
   }
 
   private mvCall<T>(fn: () => Promise<T>): Promise<T> {
@@ -1162,11 +1174,15 @@ export class ScanQueue {
   }
 
   // Slow down after a 429: double the wait up to 2 min, and ask again.
-  private backoff(e: Entry, retryAfterMs: number | null): void {
+  private slow(retryAfterMs: number | null): void {
     this.state.wait = Math.min(Math.max(this.state.wait * 2, retryAfterMs ?? 0), mvPace.max);
     this.state.banner = `Master Vault is slow: waiting ${Math.round(this.state.wait / 1000)} s`;
     // The log line has no code.
     console.warn("scan: MV answered 429, wait", this.state.wait);
+  }
+
+  private backoff(e: Entry, retryAfterMs: number | null): void {
+    this.slow(retryAfterMs);
     if (++e.tries >= mvPace.tries429) {
       e.item.status = "error";
       e.item.message = "Master Vault is busy. Retry later";

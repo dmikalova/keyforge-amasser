@@ -577,6 +577,7 @@ const handle = async (r: Request): Promise<unknown> => {
         await kfc.revoke(a.token).catch(() => {});
       }
       await scanQueue.reset();
+      await importQueue.reset();
       await store.clear();
       // The sync area holds the settings of Amasser 1, which init would move back.
       await chrome.storage.sync.clear();
@@ -605,6 +606,7 @@ const handle = async (r: Request): Promise<unknown> => {
           await kfc.revoke(a.token).catch(() => {});
         }
         await scanQueue.forgetCopies();
+        await importQueue.reset();
       }
       await store.removeAccount(r.site, r.id);
       return state();
@@ -619,6 +621,7 @@ const handle = async (r: Request): Promise<unknown> => {
         if (a.id !== u.id) {
           await engine.dropConnect(true);
           await scanQueue.forgetCopies();
+          await importQueue.reset();
           await store.removeAccount("kfc", a.id);
         }
       }
