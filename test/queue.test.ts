@@ -139,6 +139,7 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
     settingsFail,
     settingsHold,
     advance,
+    kfc,
     mv,
     mvCalls,
     kfcSeen,
@@ -1912,5 +1913,161 @@ describe("review fixes of the name and the status (T-80, T-81)", () => {
       set: () => Promise.resolve(),
     });
     expect(await e2.queue()).toHaveLength(1);
+  });
+});
+
+describe("a new deck is done when Decks has it (T-294)", () => {
+  it("goes registered, labelled, waiting for Decks, done, and writes the label as text", async () => {
+    const w = world((c) => created(c));
+    const asked: { id: string; text: string; at: number }[] = [];
+    let unknown = 3;
+    w.kfc.locate = (id, text) => {
+      asked.push({ id, text, at: w.clock() });
+      return Promise.resolve(unknown-- > 0 ? "unknown" : "ok");
+    };
+    const q = w.make();
+    const stages: (string | null)[] = [];
+    q.onChange(() => stages.push(q.queue()[0]?.stage ?? null));
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done", slot: "B100" });
+    expect(stages).toContain("registered");
+    expect(stages).toContain("labelled");
+    expect(asked).toHaveLength(4);
+    expect(asked.every((a) => a.text === "B100")).toBe(true);
+    // Backoff: 10 s, 20 s, 40 s between the polls.
+    const gaps = asked.slice(1).map((a, i) => a.at - (asked[i]?.at ?? 0));
+    expect(gaps).toEqual([10_000, 20_000, 40_000]);
+    expect(JSON.stringify([q.queue(), w.kv.data["scan.queue"]])).not.toContain(codeN(1));
+  });
+
+  it("shows the waiting item and counts it, while the next scan is not held up", async () => {
+    const w = world((c) => created(c));
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    w.kfc.locate = async () => {
+      await gate;
+      return "ok";
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.scan(codeN(2), add);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(q.queue().map((i) => i.status)).toEqual(["waiting", "waiting"]);
+    expect(q.status()).toMatchObject({ waiting: 2, left: 0, dismissable: 0, retryable: 0 });
+    await q.dismissAll();
+    expect(q.queue()).toHaveLength(2);
+    release();
+    await q.idle();
+    expect(q.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
+  });
+
+  it("goes on after a worker restart, and stops after 12 polls with an error that Retry resumes", async () => {
+    const w = world((c) => created(c));
+    let mode: "unknown" | "ok" = "unknown";
+    let polls = 0;
+    w.kfc.locate = () => {
+      polls++;
+      return Promise.resolve(mode);
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(polls).toBe(12);
+    expect(q.queue()[0]).toMatchObject({ status: "error", stage: "waiting" });
+    expect(q.status()).toMatchObject({ retryable: 1, dismissable: 1 });
+    mode = "ok";
+    await q.retryAll();
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
+
+    // A worker that stops while the deck waits: the next one reads the wait and goes on.
+    const v = world((c) => created(c));
+    const a = v.make();
+    let n = 0;
+    v.kfc.locate = () => Promise.resolve(++n < 3 ? "unknown" : "ok");
+    await a.scan(codeN(2), add);
+    await new Promise((r) => setTimeout(r, 5));
+    const stored = v.kv.data["scan.queue"] as { wait?: unknown }[];
+    expect(stored.length).toBe(1);
+    const b = v.make();
+    await b.load();
+    await b.idle();
+    expect(b.queue()[0]?.status).toBe("owned");
+  });
+
+  it("is done at once on a server without the locations route", async () => {
+    const w = world((c) => created(c));
+    w.kfc.locate = () => Promise.resolve("unsupported");
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
+  });
+
+  it("does not wait when File away is off", async () => {
+    const w = world((c) => created(c));
+    let asked = 0;
+    w.kfc.locate = () => {
+      asked++;
+      return Promise.resolve("unknown");
+    };
+    const q = w.make();
+    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
+    expect(asked).toBe(0);
+  });
+});
+
+describe("Kfc.locate", () => {
+  const sign = () => ({
+    json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+  });
+
+  it("sends deck and label only, and reads the result of each deck", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("PUT", /\/api\/amasser\/locations$/, () => ({
+        json: {
+          results: [
+            { deckId: "a", result: "ok" },
+            { deckId: "b", result: "unknown" },
+          ],
+        },
+      }));
+    const r = await new Kfc(net.fetch, Date.now, 1).locate("r", [
+      { deckId: "a", location: "B1" },
+      { deckId: "b", location: "B2" },
+    ]);
+    expect([...r]).toEqual([
+      ["a", "ok"],
+      ["b", "unknown"],
+    ]);
+    const put = net.calls.find((c) => c.method === "PUT");
+    expect(put?.body).toEqual({
+      items: [
+        { deckId: "a", location: "B1" },
+        { deckId: "b", location: "B2" },
+      ],
+    });
+  });
+
+  it("answers unsupported on a 404 and throws on an odd body", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const none = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("PUT", /\/api\/amasser\/locations$/, () => ({ status: 404, json: {} }));
+    const r = await new Kfc(none.fetch, Date.now, 1).locate("r", [{ deckId: "a", location: "B1" }]);
+    expect(r.get("a")).toBe("unsupported");
+    const odd = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("PUT", /\/api\/amasser\/locations$/, () => ({ json: { nope: 1 } }));
+    await expect(
+      new Kfc(odd.fetch, Date.now, 1).locate("r", [{ deckId: "a", location: "B1" }]),
+    ).rejects.toThrow("unexpected body");
   });
 });

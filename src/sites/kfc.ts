@@ -61,6 +61,16 @@ const parseCopy = (c: unknown): Copy => {
   };
 };
 
+/** One Location text to write: the deck, and the label that the slot made. */
+export interface LocationItem {
+  deckId: string;
+  location: string;
+  clone?: boolean;
+}
+
+/** The answer for one deck: ok, unknown (kf.c has no such claimed deck), unsupported (no route) or error. */
+export type LocateResult = "ok" | "unknown" | "unsupported" | "error";
+
 export class Kfc {
   private access: { token: string; until: number; refresh: string } | null = null;
 
@@ -226,6 +236,46 @@ export class Kfc {
       }
       throw e;
     }
+  }
+
+  /**
+   * Locate writes the Location text of decks (PUT /api/amasser/locations).
+   * Each result says "ok", or "unknown" when kf.c has no such claimed deck
+   * yet (the deck is not loaded). A server without the route (404) gives
+   * "unsupported" for every item: the caller falls back to the copy route.
+   * No code, token or note goes in the request.
+   */
+  async locate(
+    refresh: string,
+    items: LocationItem[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, LocateResult>> {
+    const out = new Map<string, LocateResult>();
+    let r: unknown;
+    try {
+      r = await this.api(refresh, "PUT", "/api/amasser/locations", signal, { items });
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
+        for (const i of items) {
+          out.set(i.deckId, "unsupported");
+        }
+        return out;
+      }
+      throw e;
+    }
+    const list = obj(r)["results"] ?? obj(r)["items"];
+    if (!Array.isArray(list)) {
+      throw new Error("kf.c answered the locations with an unexpected body");
+    }
+    for (const x of list) {
+      const o = obj(x);
+      const id = str(o["deckId"]);
+      const res = str(o["result"] ?? o["status"]);
+      if (id !== "") {
+        out.set(id, res === "unknown" ? "unknown" : res === "ok" ? "ok" : "error");
+      }
+    }
+    return out;
   }
 
   /** Copies returns all copies of the user, a page of 500 at a time. */

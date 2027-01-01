@@ -25,7 +25,12 @@ export type ItemStatus =
   | "invalid"
   | "error"
   | "clone"
-  | "filed";
+  | "filed"
+  /** Registered and labelled: Decks has not loaded the deck yet. */
+  | "waiting";
+
+/** The stage of a new deck, for the page. It never holds a code. */
+export type Stage = "registered" | "labelled" | "waiting" | "done";
 
 /** ScanItem is what a page sees. It never holds the code. */
 export interface ScanItem {
@@ -41,6 +46,8 @@ export interface ScanItem {
   deckId: string | null;
   /** The name of the deck on MV (public deck data, at most 120 characters), or null while it is not known. */
   name: string | null;
+  /** Where a new deck is on its way to "done" (null for an item that has no such way). */
+  stage: Stage | null;
   message: string;
 }
 
@@ -57,6 +64,8 @@ export interface QueueStatus {
   left: number;
   etaMs: number;
   banner: string;
+  /** The items that wait for Decks to load their deck. */
+  waiting: number;
   /** The items that Retry all would start: a failed scan that still has its code. */
   retryable: number;
   /** The items that Dismiss all would remove: every item that is not waiting or running. */
@@ -114,6 +123,11 @@ export interface KfcScan {
   deleteCopy(copyId: string, signal?: AbortSignal): Promise<void>;
   /** The taken positions of each box that kf.c keeps, or null if it has none. */
   taken(): Promise<Taken | null>;
+  /**
+   * Write the Location text of a deck. "unknown" means that kf.c does not have
+   * the deck yet, "unsupported" that the server has no such route. Absent: unsupported.
+   */
+  locate?(deckId: string, location: string): Promise<"ok" | "unknown" | "unsupported" | "error">;
 }
 
 export interface ScanDeps {
@@ -143,7 +157,14 @@ interface Entry {
   placed?: boolean;
   /** MV took the code (a 409 without a deck ID): a retry must not register again. */
   registered?: boolean;
+  /** A new deck that waits for Decks to load it: the polls so far and the time of the next. */
+  wait?: { tries: number; at: number };
+  /** The wait for Decks ended without the deck: Retry waits again. */
+  waited?: boolean;
 }
+
+/** The polls for a deck that Decks loads: 10 s, doubled up to 5 min, at most 12 polls (about 35 min). */
+export const decksWait = { base: 10_000, max: 300_000, tries: 12 } as const;
 
 interface State {
   seq: number;
@@ -230,6 +251,7 @@ export class ScanQueue {
       for (const e of this.entries) {
         // A queue stored by an older build has no name.
         e.item.name = deckName(e.item.name);
+        e.item.stage ??= null;
         if (e.item.status === "working") {
           e.item.status = "queued";
         }
@@ -239,6 +261,8 @@ export class ScanQueue {
       this.state = { ...idle(), ...(got[key.state] as Partial<State> | undefined) };
       await this.placeWaiting();
       this.kick();
+      // A deck that waited for Decks when the worker stopped goes on waiting.
+      this.kickWait();
     })();
     return this.loaded;
   }
@@ -318,10 +342,12 @@ export class ScanQueue {
 
   status(): QueueStatus {
     const left = this.entries.filter((e) => e.item.status === "queued").length;
+    const waiting = this.entries.filter((e) => e.item.status === "waiting").length;
     const retryable = this.entries.filter((e) => this.retryable(e)).length;
     const dismissable = this.entries.filter((e) => this.dismissable(e)).length;
     return {
       left,
+      waiting,
       etaMs: left * this.state.wait,
       banner: this.state.banner,
       retryable,
@@ -368,9 +394,89 @@ export class ScanQueue {
 
   /** Idle resolves when the queue has nothing to do now. */
   async idle(): Promise<void> {
-    while (this.loop !== null) {
-      await this.loop;
+    while (this.loop !== null || this.waiter !== null) {
+      await Promise.all([this.loop, this.waiter]);
     }
+  }
+
+  /** The loop that polls the decks that wait for Decks. It is not the MV loop: a scan never waits for it. */
+  private waiter: Promise<void> | null = null;
+
+  private kickWait(): void {
+    if (
+      this.waiter !== null ||
+      !this.entries.some((x) => x.wait !== undefined && x.item.status === "waiting")
+    ) {
+      return;
+    }
+    this.waiter = this.pollDecks()
+      .catch(() => undefined)
+      .finally(() => {
+        this.waiter = null;
+        // A deck that began to wait while the loop ended.
+        this.kickWait();
+      });
+  }
+
+  private async pollDecks(): Promise<void> {
+    for (;;) {
+      const gen = this.gen;
+      const waiting = this.entries.filter(
+        (x) => x.wait !== undefined && x.item.status === "waiting",
+      );
+      const e = waiting.sort((a, b) => (a.wait?.at ?? 0) - (b.wait?.at ?? 0))[0];
+      if (e?.wait === undefined) {
+        return;
+      }
+      const gap = e.wait.at - this.d.now();
+      if (gap > 0) {
+        await this.d.sleep(gap);
+      }
+      if (gen !== this.gen || !this.entries.includes(e) || e.item.status !== "waiting") {
+        continue;
+      }
+      await this.pollOne(e);
+    }
+  }
+
+  // One poll: write the Location text. Only "ok" (or a server without the route) ends the wait.
+  private async pollOne(e: Entry): Promise<void> {
+    const gen = this.gen;
+    const w = e.wait;
+    const copy = this.copies.get(e.copyId);
+    const deckId = e.item.deckId;
+    if (w === undefined) {
+      return;
+    }
+    let result: "ok" | "unknown" | "unsupported" | "error" = "error";
+    if (deckId === null || copy?.slot == null || this.d.kfc.locate === undefined) {
+      result = "unsupported";
+    } else {
+      try {
+        result = await this.d.kfc.locate(deckId, copy.slot);
+      } catch {
+        result = "error";
+      }
+    }
+    if (gen !== this.gen || !this.entries.includes(e) || e.item.status !== "waiting") {
+      return;
+    }
+    if (result === "ok" || result === "unsupported") {
+      delete e.wait;
+      e.item.status = "owned";
+      e.item.stage = "done";
+      e.item.message = "";
+    } else if (++w.tries >= decksWait.tries) {
+      delete e.wait;
+      e.item.status = "error";
+      e.item.stage = "waiting";
+      e.item.message = "Decks has not loaded this deck yet. Retry later";
+      e.waited = true;
+    } else {
+      w.at = this.d.now() + Math.min(decksWait.base * 2 ** (w.tries - 1), decksWait.max);
+    }
+    this.prune();
+    await this.save();
   }
 
   private hasWork(): boolean {
@@ -449,6 +555,7 @@ export class ScanQueue {
       slot: null,
       deckId: null,
       name: null,
+      stage: null,
       message: "",
     };
     const entry: Entry = {
@@ -698,39 +805,52 @@ export class ScanQueue {
   }
 
   private retryable(e: Entry): boolean {
-    return e.item.status === "error" && e.code !== null;
+    return e.item.status === "error" && (e.code !== null || e.waited === true);
   }
 
   async retry(id: string): Promise<void> {
     await this.load();
     const e = this.entries.find((x) => x.item.id === id);
     if (e !== undefined && this.retryable(e)) {
-      e.item.status = "queued";
-      e.item.message = "";
-      e.tries = 0;
+      this.again(e);
     }
     this.paused = false;
     await this.save();
     this.kick();
+    this.kickWait();
+  }
+
+  // A failed scan goes back to MV; a deck that Decks did not load in time waits again.
+  private again(e: Entry): void {
+    e.item.message = "";
+    e.tries = 0;
+    if (e.waited === true && e.code === null) {
+      delete e.waited;
+      e.wait = { tries: 0, at: this.d.now() };
+      e.item.status = "waiting";
+      e.item.stage = "waiting";
+      e.item.message = "Waiting for Decks to load this deck";
+    } else {
+      e.item.status = "queued";
+    }
   }
 
   async retryAll(): Promise<void> {
     await this.load();
     for (const e of this.entries) {
       if (this.retryable(e)) {
-        e.item.status = "queued";
-        e.item.message = "";
-        e.tries = 0;
+        this.again(e);
       }
     }
     this.paused = false;
     await this.save();
     this.kick();
+    this.kickWait();
   }
 
   // A scan that waits for MV, or that MV works on, stays in the list.
   private dismissable(e: Entry): boolean {
-    return e.item.status !== "queued" && e.item.status !== "working";
+    return e.item.status !== "queued" && e.item.status !== "working" && e.item.status !== "waiting";
   }
 
   /**
@@ -747,15 +867,23 @@ export class ScanQueue {
   /** Dismiss removes an entry of the list, and its code with it. */
   async dismiss(id: string): Promise<void> {
     await this.load();
-    this.entries = this.entries.filter((e) => e.item.id !== id || e.item.status === "working");
+    this.entries = this.entries.filter(
+      (e) => e.item.id !== id || e.item.status === "working" || e.item.status === "waiting",
+    );
     await this.save();
   }
 
   // Prune drops the oldest finished entries, so that the storage does not grow.
   private prune(): void {
-    let done = this.entries.filter((e) => e.code === null && e.item.status !== "queued").length;
+    let done = this.entries.filter(
+      (e) => e.code === null && e.item.status !== "queued" && e.item.status !== "waiting",
+    ).length;
     this.entries = this.entries.filter((e) => {
-      const finished = e.code === null && e.item.status !== "queued" && e.item.status !== "working";
+      const finished =
+        e.code === null &&
+        e.item.status !== "queued" &&
+        e.item.status !== "working" &&
+        e.item.status !== "waiting";
       if (finished && done > keepDone) {
         done--;
         return false;
@@ -1016,7 +1144,7 @@ export class ScanQueue {
           await this.finish(e, "error", null, "Master Vault failed. Retry later");
         } else if (r.deckId !== null) {
           this.fast();
-          await this.finish(e, "owned", r.deckId, "", deckName(r.name));
+          await this.finish(e, "owned", r.deckId, "", deckName(r.name), true);
         } else {
           // A 409 has no UUID: remember that MV took the code, and look the deck up.
           e.registered = true;
@@ -1039,7 +1167,7 @@ export class ScanQueue {
       if (deckId === null) {
         await this.finish(e, "error", null, "Registered, but the deck is not known. Retry");
       } else {
-        await this.finish(e, "owned", deckId, "", name);
+        await this.finish(e, "owned", deckId, "", name, true);
       }
       return true;
     } catch (err) {
@@ -1083,8 +1211,14 @@ export class ScanQueue {
     deckId: string | null,
     message = "",
     name: string | null = null,
+    fresh = false,
   ): Promise<void> {
     if (status === "owned" && deckId !== null) {
+      // Registered at MV: the page sees the stage while kf.c takes the deck.
+      if (fresh) {
+        e.item.stage = "registered";
+        await this.save();
+      }
       await this.d.kfc.mine([deckId]);
     }
     let copy = this.copies.get(e.copyId);
@@ -1102,6 +1236,15 @@ export class ScanQueue {
       }
     }
     e.item.status = status;
+    e.item.stage = status === "owned" ? "done" : null;
+    // A deck that is new to kf.c is done when Decks has loaded it and has its Location text.
+    const label = this.copies.get(e.copyId)?.slot ?? null;
+    if (fresh && status === "owned" && deckId !== null && label !== null && e.opts.fileAway) {
+      e.item.status = "waiting";
+      e.item.stage = "labelled";
+      e.wait = { tries: 0, at: this.d.now() };
+      message = "Waiting for Decks to load this deck";
+    }
     // A clone has no deck from its own scan: keep the deck that its copy already has.
     e.item.deckId = deckId ?? this.copies.get(e.copyId)?.deckId ?? e.item.deckId;
     e.item.name = name ?? deckName(this.copies.get(e.copyId)?.name) ?? e.item.name;
@@ -1128,6 +1271,7 @@ export class ScanQueue {
     }
     this.prune();
     await this.save();
+    this.kickWait();
   }
 
   // Reconcile joins two copies of one deck: a deck URL and a code, or a

@@ -134,6 +134,34 @@ interface ScanEngine {
 }
 ```
 
+### A new deck is done when Decks has it (T-294)
+
+The Location of a deck is a text field on kf.c. The slot mechanism of Amasser
+only makes the label; kf.c has no notion of a slot. A scanned new deck is
+"fully done" when all of this is true:
+
+1. MV registered the code (201, or 409 "already in your collection").
+2. The slot label was made and stored on the copy. Stage `registered`, then
+   `labelled` (kf.c got the copy, and the label is its Location text).
+3. kf.c claimed the deck as mine (`POST /api/amasser/mine`). kf.c queues the
+   load of a deck that it does not know.
+4. Decks has loaded the deck and has the Location text. The item has status
+   `waiting` and stage `waiting` ("Waiting for Decks"). The queue polls
+   `PUT /api/amasser/locations` with `{items:[{deckId,location}]}`: the result
+   `unknown` means that kf.c has no such claimed deck yet; `ok` ends the wait.
+   The polls run 10 s, 20 s, 40 s, up to 5 min apart, at most 12 (about 35
+   min). The next poll time and the count are stored with the item, so that a
+   worker restart goes on. After the last poll the item is an `error` ("Decks
+   has not loaded this deck yet") with stage `waiting`, and Retry waits again.
+5. Status `owned`, stage `done`.
+
+A server without the locations route (404) gives `unsupported`: the copy route
+already wrote the label, so the item is done at once. A scan with File away off
+writes no label and does not wait. The wait never blocks the MV loop. The
+items and the status carry no code: the status has `waiting`, the count of the
+items that wait for Decks, next to `left`, `retryable` and `dismissable`. A
+waiting item is not dismissable.
+
 A `ScanItem` never holds the code after the page gets it: it holds the
 hash prefix for display, the status, the slot and the deck name.
 
