@@ -69,7 +69,10 @@ export interface LocationItem {
 }
 
 /** The answer for one deck: ok, unknown (kf.c has no such claimed deck), unsupported (no route) or error. */
-export type LocateResult = "ok" | "unknown" | "unsupported" | "error";
+export type LocateResult = "ok" | "unknown" | "invalid" | "unsupported" | "error";
+
+/** The most decks that one locations request carries. */
+export const maxLocations = 200;
 
 export class Kfc {
   private access: { token: string; until: number; refresh: string } | null = null;
@@ -137,6 +140,8 @@ export class Kfc {
     path: string,
     signal?: AbortSignal,
     body?: unknown,
+    /** False: a 429 throws at once (with its Retry-After), for a caller that paces itself. */
+    retry429 = true,
   ): Promise<unknown> {
     for (let attempt = 1; ; attempt++) {
       const token = await this.token(refresh, signal);
@@ -154,7 +159,7 @@ export class Kfc {
         });
       } catch (e) {
         // decks.keyforge.cards allows 60 writes a minute after a burst of 30.
-        if (!(e instanceof HttpError) || e.status !== 429 || attempt >= kfcRetries) {
+        if (!(e instanceof HttpError) || e.status !== 429 || !retry429 || attempt >= kfcRetries) {
           throw e;
         }
         await sleep(this.retryMs * attempt, signal);
@@ -251,9 +256,20 @@ export class Kfc {
     signal?: AbortSignal,
   ): Promise<Map<string, LocateResult>> {
     const out = new Map<string, LocateResult>();
+    if (items.length > maxLocations) {
+      // The site limits the requests of an IP: send whole batches, never one each.
+      for (let i = 0; i < items.length; i += maxLocations) {
+        const part = await this.locate(refresh, items.slice(i, i + maxLocations), signal);
+        for (const [k, v] of part) {
+          out.set(k, v);
+        }
+      }
+      return out;
+    }
     let r: unknown;
     try {
-      r = await this.api(refresh, "PUT", "/api/amasser/locations", signal, { items });
+      // A 429 is not retried here: the caller waits for its Retry-After.
+      r = await this.api(refresh, "PUT", "/api/amasser/locations", signal, { items }, false);
     } catch (e) {
       if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
         for (const i of items) {
@@ -272,7 +288,16 @@ export class Kfc {
       const id = str(o["deckId"]);
       const res = str(o["result"] ?? o["status"]);
       if (id !== "") {
-        out.set(id, res === "unknown" ? "unknown" : res === "ok" ? "ok" : "error");
+        out.set(
+          id,
+          res === "unknown"
+            ? "unknown"
+            : res === "ok"
+              ? "ok"
+              : res === "invalid"
+                ? "invalid"
+                : "error",
+        );
       }
     }
     return out;

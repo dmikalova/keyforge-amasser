@@ -5,6 +5,8 @@ export class HttpError extends Error {
   readonly status: number;
   readonly url: string;
   readonly body: unknown;
+  /** The Retry-After of a 429, in ms, or null. */
+  retryAfterMs: number | null = null;
 
   constructor(status: number, url: string, body: unknown) {
     super(`${url}: HTTP ${status}`);
@@ -43,7 +45,12 @@ export const call = async (f: Fetch, url: string, init: RequestInit): Promise<un
     throw new AuthError(r.status, url, b);
   }
   if (!r.ok) {
-    throw new HttpError(r.status, url, b);
+    const e = new HttpError(r.status, url, b);
+    const v = Number(r.headers.get("retry-after"));
+    if (r.status === 429 && r.headers.get("retry-after")?.trim() && Number.isFinite(v) && v >= 0) {
+      e.retryAfterMs = Math.round(v * 1000);
+    }
+    throw e;
   }
   return b;
 };

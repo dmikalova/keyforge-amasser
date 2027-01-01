@@ -47,7 +47,9 @@ export interface Call {
   credentials: string;
 }
 
-export type Handler = (c: Call) => { status?: number; json?: unknown } | undefined;
+export type Handler = (
+  c: Call,
+) => { status?: number; json?: unknown; headers?: Record<string, string> } | undefined;
 
 /** FakeFetch answers each call with the first handler that returns an answer. */
 export class FakeFetch {
@@ -59,7 +61,7 @@ export class FakeFetch {
   on(
     method: string,
     url: string | RegExp,
-    answer: (c: Call) => { status?: number; json?: unknown },
+    answer: (c: Call) => { status?: number; json?: unknown; headers?: Record<string, string> },
   ): this {
     this.handlers.push((c) => {
       const hit = typeof url === "string" ? c.url === url : url.test(c.url);
@@ -84,7 +86,7 @@ export class FakeFetch {
       if (a !== undefined) {
         // A 204 must have a null body.
         const body = a.json === undefined ? null : JSON.stringify(a.json);
-        const res = new Response(body, { status: a.status ?? 200 });
+        const res = new Response(body, { status: a.status ?? 200, headers: a.headers ?? {} });
         const hold = this.hold;
         if (hold === null) {
           return Promise.resolve(res);

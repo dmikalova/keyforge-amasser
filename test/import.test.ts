@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { importEngine } from "../src/engine/import.ts";
 import { ImportQueue } from "../src/import/queue.ts";
-import { AuthError } from "../src/http.ts";
+import { AuthError, HttpError } from "../src/http.ts";
 import type { LocateResult, LocationItem } from "../src/sites/kfc.ts";
 import { MvRateLimit } from "../src/sites/mv.ts";
 import { MemoryKV } from "./fakes.ts";
@@ -33,6 +33,9 @@ const world = () => {
     lookups: [] as string[],
     mode: "normal" as "normal" | "unsupported" | "down" | "auth",
     limit: 0,
+    kfc429: 0,
+    retryAfter: null as number | null,
+    slept: [] as number[],
     texts: new Map<string, string>(),
     clones: new Map<string, string>(),
   };
@@ -54,6 +57,12 @@ const world = () => {
       },
       locate: (items) => {
         w.writes.push(items);
+        if (w.kfc429 > 0) {
+          w.kfc429--;
+          const e = new HttpError(429, "https://decks.keyforge.cards/x", null);
+          e.retryAfterMs = w.retryAfter;
+          return Promise.reject(e);
+        }
         if (w.mode === "down") {
           return Promise.reject(new Error("net"));
         }
@@ -75,6 +84,7 @@ const world = () => {
       },
       now: () => t,
       sleep: (ms) => {
+        w.slept.push(ms);
         t += ms;
         return Promise.resolve();
       },
@@ -277,5 +287,60 @@ describe("the Archivist import", () => {
     expect(await e.parse(csv(line({ mv: "a" })))).toMatchObject({ ok: true });
     expect(await e.status()).toMatchObject({ state: "none" });
     expect(await e.cancel()).toMatchObject({ state: "none" });
+  });
+
+  it("writes whole batches of 100, not one request for each deck", async () => {
+    const { make, w } = world();
+    const rows = Array.from({ length: 250 }, (_, i) => {
+      w.known.add(`d${i}`);
+      return line({ mv: `d${i}`, pos: String(i) });
+    });
+    const q = make();
+    await q.start(csv(...rows), "space");
+    await q.idle();
+    expect(w.writes.map((b) => b.length)).toEqual([100, 100, 50]);
+    expect(q.status()).toMatchObject({ state: "done", applied: 250 });
+  });
+
+  it("batches the decks that a code resolved, with the decks that have an ID", async () => {
+    const { make, w } = world();
+    for (const id of ["a", "b", "c", "d"]) {
+      w.known.add(id);
+    }
+    w.codes.set("C1", "c");
+    w.codes.set("C2", "d");
+    const q = make();
+    await q.start(
+      csv(line({ mv: "a" }), line({ mv: "b" }), line({ code: "C1" }), line({ code: "C2" })),
+      "space",
+    );
+    await q.idle();
+    expect(w.writes.length).toBeLessThanOrEqual(2);
+    expect(q.status()).toMatchObject({ state: "done", applied: 4 });
+  });
+
+  it("honours Retry-After of a 429, and does not count it as a failure", async () => {
+    const { make, w } = world();
+    w.known.add("a");
+    w.kfc429 = 2;
+    w.retryAfter = 90_000;
+    const q = make();
+    await q.start(csv(line({ mv: "a" })), "space");
+    await q.idle();
+    expect(w.slept.filter((ms) => ms >= 90_000)).toHaveLength(2);
+    expect(q.status()).toMatchObject({ state: "done", applied: 1 });
+  });
+
+  it("stops with a message after repeated 429s", async () => {
+    const { make, w } = world();
+    w.kfc429 = 100;
+    const q = make();
+    await q.start(csv(line({ mv: "a" })), "space");
+    await q.idle();
+    expect(w.writes).toHaveLength(6);
+    expect(q.status()).toMatchObject({
+      state: "error",
+      message: "keyforge.cards is busy. Try again later",
+    });
   });
 });

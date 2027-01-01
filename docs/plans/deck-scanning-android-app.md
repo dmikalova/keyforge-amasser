@@ -155,6 +155,14 @@ only makes the label; kf.c has no notion of a slot. A scanned new deck is
    has not loaded this deck yet") with stage `waiting`, and Retry waits again.
 5. Status `owned`, stage `done`.
 
+Each poll cycle sends ONE request with all the decks that are due (up to 200), because
+the site limits the requests of an IP (20 a second, 2000 an hour, then a ban after
+repeated denials; 600 a minute for the route). A 429 is not a poll: the whole waiting
+loop waits for Retry-After (at least 30 s, doubling, at most 10 min), and after 6
+denials in a row it stops until the next scan, Retry or restart. The result
+`invalid` ends the item as an error. The import writes 100 decks a request and
+follows the same rule for a 429.
+
 A server without the locations route (404) gives `unsupported`: the copy route
 already wrote the label, so the item is done at once. A scan with File away off
 writes no label and does not wait. The wait never blocks the MV loop. The

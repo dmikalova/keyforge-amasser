@@ -9,7 +9,7 @@
  * logged or returned: the status holds counts, the deck names (public) and
  * the Location texts.
  */
-import { AuthError } from "../http.ts";
+import { AuthError, HttpError } from "../http.ts";
 import { type DeckRef, MvRateLimit } from "../sites/mv.ts";
 import type { LocateResult, LocationItem } from "../sites/kfc.ts";
 import { mvPace } from "../scan/queue.ts";
@@ -96,6 +96,8 @@ export class ImportQueue {
   private loaded: Promise<void> | null = null;
   private run: Promise<void> | null = null;
   private wait: number = mvPace.base;
+  /** The time of the last write to kf.c. */
+  private flushed = Number.NEGATIVE_INFINITY;
 
   private readonly d: ImportDeps;
 
@@ -139,6 +141,7 @@ export class ImportQueue {
     }
     const job = this.make(r.rows, sep);
     this.job = job;
+    this.flushed = Number.NEGATIVE_INFINITY;
     await this.save();
     this.kick();
     return { ok: true, status: this.status() };
@@ -266,28 +269,36 @@ export class ImportQueue {
 
   private async go(job: Job): Promise<void> {
     while (this.live(job)) {
-      const first = job.items[0];
-      if (first === undefined) {
+      if (job.items.length === 0) {
         job.state = "done";
         job.message = "";
         await this.save();
         return;
       }
-      if (first.d === undefined && first.k !== true) {
-        if (!(await this.resolve(job, first))) {
-          return;
-        }
-      } else if (first.d === undefined) {
-        this.drop(job, first, "A clone without its original deck");
+      const lone = job.items.find((x) => x.d === undefined && x.k === true);
+      if (lone !== undefined) {
+        this.drop(job, lone, "A clone without its original deck");
         continue;
       }
-      // The decks with an ID, a batch at a time (clones apart: they share the deck ID).
-      const clone = first.k === true;
-      const group = job.items
-        .filter((x) => x.d !== undefined && (x.k === true) === clone)
-        .slice(0, batch);
-      if (!(await this.write(job, group, clone))) {
-        return;
+      const ready = job.items.filter((x) => x.d !== undefined);
+      const open = job.items.find((x) => x.d === undefined);
+      // The site limits the requests of an IP: write whole batches. A batch goes when it is full,
+      // when no code waits to be found, or when the last write is a minute old.
+      const first = ready[0];
+      if (
+        first !== undefined &&
+        (ready.length >= batch || open === undefined || this.d.now() - this.flushed >= 60_000)
+      ) {
+        const clone = first.k === true;
+        const group = ready.filter((x) => (x.k === true) === clone).slice(0, batch);
+        this.flushed = this.d.now();
+        if (!(await this.write(job, group, clone))) {
+          return;
+        }
+      } else if (open !== undefined) {
+        if (!(await this.resolve(job, open))) {
+          return;
+        }
       }
     }
   }
@@ -356,6 +367,7 @@ export class ImportQueue {
       return !later;
     });
     let results = new Map<string, LocateResult>();
+    let limited = 0;
     for (let fails = 0; send.length > 0;) {
       try {
         const items: LocationItem[] = send.map((x) => ({
@@ -368,6 +380,19 @@ export class ImportQueue {
       } catch (e) {
         if (e instanceof AuthError) {
           return this.stop(job, "error", "Sign in to keyforge.cards again");
+        }
+        if (e instanceof HttpError && e.status === 429) {
+          // Honour Retry-After; a 429 is not a failure, but repeated ones may end in a ban: stop.
+          if (++limited >= 6) {
+            return this.stop(job, "error", "keyforge.cards is busy. Try again later");
+          }
+          await this.d.sleep(
+            Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
+          );
+          if (!this.live(job)) {
+            return false;
+          }
+          continue;
         }
         if (++fails >= maxFails) {
           return this.stop(job, "error", "Could not reach keyforge.cards");
@@ -393,6 +418,8 @@ export class ImportQueue {
         job.seen[seenKey(x)] = x.i;
       } else if (res === "unknown") {
         this.drop(job, x, "Not in your collection on keyforge.cards");
+      } else if (res === "invalid") {
+        this.drop(job, x, "keyforge.cards did not take this text");
       } else {
         this.drop(job, x, "keyforge.cards did not take this text");
       }

@@ -8,7 +8,7 @@
  * A code goes only to MV, and stays in the storage of the device until its
  * deck is registered. kf.c gets the hash of a code, never the code.
  */
-import { AuthError } from "../http.ts";
+import { AuthError, HttpError } from "../http.ts";
 import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import { codeHash, parseScan } from "./code.ts";
@@ -127,7 +127,9 @@ export interface KfcScan {
    * Write the Location text of a deck. "unknown" means that kf.c does not have
    * the deck yet, "unsupported" that the server has no such route. Absent: unsupported.
    */
-  locate?(deckId: string, location: string): Promise<"ok" | "unknown" | "unsupported" | "error">;
+  locate?(
+    items: { deckId: string; location: string }[],
+  ): Promise<Map<string, "ok" | "unknown" | "invalid" | "unsupported" | "error">>;
 }
 
 export interface ScanDeps {
@@ -177,6 +179,8 @@ interface State {
   /** The copies that were merged away and that kf.c must delete. */
   deleted: string[];
   banner: string;
+  /** No poll of Decks before this time (ms): a 429 of kf.c set it. */
+  decksPause?: number;
 }
 
 /** The most time that a sync with kf.c takes. */
@@ -404,8 +408,15 @@ export class ScanQueue {
   /** The loop that polls the decks that wait for Decks. It is not the MV loop: a scan never waits for it. */
   private waiter: Promise<void> | null = null;
 
-  private kickWait(): void {
+  /** Set when repeated 429s stopped the polls: only a new call of the user starts them again. */
+  private halted = false;
+
+  private kickWait(fresh = true): void {
+    if (fresh) {
+      this.halted = false;
+    }
     if (
+      this.halted ||
       this.waiter !== null ||
       !this.entries.some((x) => x.wait !== undefined && x.item.status === "waiting")
     ) {
@@ -416,69 +427,125 @@ export class ScanQueue {
       .finally(() => {
         this.waiter = null;
         // A deck that began to wait while the loop ended.
-        this.kickWait();
+        this.kickWait(false);
       });
   }
 
   private async pollDecks(): Promise<void> {
+    let limited = 0;
     for (;;) {
       const gen = this.gen;
       const waiting = this.entries.filter(
         (x) => x.wait !== undefined && x.item.status === "waiting",
       );
-      const e = waiting.sort((a, b) => (a.wait?.at ?? 0) - (b.wait?.at ?? 0))[0];
-      if (e?.wait === undefined) {
+      if (waiting.length === 0) {
         return;
       }
-      const gap = e.wait.at - this.d.now();
+      // Wait for the earliest poll, and for the end of a rate limit.
+      const at = Math.max(
+        Math.min(...waiting.map((x) => x.wait?.at ?? 0)),
+        this.state.decksPause ?? 0,
+      );
+      const gap = at - this.d.now();
       if (gap > 0) {
         await this.d.sleep(gap);
       }
-      if (gen !== this.gen || !this.entries.includes(e) || e.item.status !== "waiting") {
+      if (gen !== this.gen) {
         continue;
       }
-      await this.pollOne(e);
+      // One request for all the decks that are due (up to 200): the site limits the requests of an IP.
+      const due = waiting
+        .filter(
+          (x) =>
+            this.entries.includes(x) &&
+            x.item.status === "waiting" &&
+            (x.wait?.at ?? 0) <= this.d.now(),
+        )
+        .slice(0, 200);
+      if (due.length === 0) {
+        continue;
+      }
+      const limit = await this.pollBatch(due);
+      if (limit === null) {
+        limited = 0;
+      } else if (++limited >= 6) {
+        // Repeated denials can end in a ban: stop. The next scan, Retry or restart goes on.
+        this.halted = true;
+        this.state.banner = "keyforge.cards is busy: Decks will be asked again later";
+        await this.save();
+        return;
+      } else {
+        // A 429 is not a poll: the whole loop waits for Retry-After, and doubles if it repeats.
+        const wait = Math.min(Math.max(limit ?? 0, 30_000 * 2 ** (limited - 1)), 600_000);
+        this.state.decksPause = this.d.now() + wait;
+        await this.save();
+      }
     }
   }
 
-  // One poll: write the Location text. Only "ok" (or a server without the route) ends the wait.
-  private async pollOne(e: Entry): Promise<void> {
+  // One batch for the due decks. It returns null, or the wait of a 429 (0 when it has no Retry-After).
+  private async pollBatch(due: Entry[]): Promise<number | null | 0> {
     const gen = this.gen;
-    const w = e.wait;
-    const copy = this.copies.get(e.copyId);
-    const deckId = e.item.deckId;
-    if (w === undefined) {
-      return;
-    }
-    let result: "ok" | "unknown" | "unsupported" | "error" = "error";
-    if (deckId === null || copy?.slot == null || this.d.kfc.locate === undefined) {
-      result = "unsupported";
-    } else {
-      try {
-        result = await this.d.kfc.locate(deckId, copy.slot);
-      } catch {
-        result = "error";
+    const rows: { e: Entry; deckId: string; slot: string }[] = [];
+    const settle: { e: Entry; result: "ok" | "unknown" | "invalid" | "unsupported" | "error" }[] =
+      [];
+    for (const e of due) {
+      const slot = this.copies.get(e.copyId)?.slot ?? null;
+      if (e.item.deckId === null || slot === null || this.d.kfc.locate === undefined) {
+        settle.push({ e, result: "unsupported" });
+      } else {
+        rows.push({ e, deckId: e.item.deckId, slot });
       }
     }
-    if (gen !== this.gen || !this.entries.includes(e) || e.item.status !== "waiting") {
-      return;
+    let limit: number | null = null;
+    if (rows.length > 0) {
+      let results = new Map<string, "ok" | "unknown" | "invalid" | "unsupported" | "error">();
+      try {
+        results = await (this.d.kfc.locate as NonNullable<KfcScan["locate"]>)(
+          rows.map((r) => ({ deckId: r.deckId, location: r.slot })),
+        );
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          limit = err.retryAfterMs ?? 0;
+        }
+      }
+      if (limit === null) {
+        for (const r of rows) {
+          settle.push({ e: r.e, result: results.get(r.deckId) ?? "error" });
+        }
+      }
     }
-    if (result === "ok" || result === "unsupported") {
-      delete e.wait;
-      e.item.status = "owned";
-      e.item.stage = "done";
-      e.item.message = "";
-    } else if (++w.tries >= decksWait.tries) {
-      delete e.wait;
-      e.item.status = "error";
-      e.item.stage = "waiting";
-      e.item.message = "Decks has not loaded this deck yet. Retry later";
-      e.waited = true;
-    } else {
-      w.at = this.d.now() + Math.min(decksWait.base * 2 ** (w.tries - 1), decksWait.max);
+    if (gen !== this.gen) {
+      return null;
+    }
+    for (const { e, result } of settle) {
+      const w = e.wait;
+      if (w === undefined || !this.entries.includes(e) || e.item.status !== "waiting") {
+        continue;
+      }
+      if (result === "ok" || result === "unsupported") {
+        delete e.wait;
+        e.item.status = "owned";
+        e.item.stage = "done";
+        e.item.message = "";
+      } else if (result === "invalid") {
+        delete e.wait;
+        e.item.status = "error";
+        e.item.stage = "labelled";
+        e.item.message = "Decks did not take this location text";
+      } else if (++w.tries >= decksWait.tries) {
+        delete e.wait;
+        e.item.status = "error";
+        e.item.stage = "waiting";
+        e.item.message = "Decks has not loaded this deck yet. Retry later";
+        e.waited = true;
+      } else {
+        w.at = this.d.now() + Math.min(decksWait.base * 2 ** (w.tries - 1), decksWait.max);
+      }
     }
     this.prune();
     await this.save();
+    return limit;
   }
 
   private hasWork(): boolean {

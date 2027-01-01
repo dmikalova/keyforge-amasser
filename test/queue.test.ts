@@ -1916,15 +1916,24 @@ describe("review fixes of the name and the status (T-80, T-81)", () => {
   });
 });
 
+type Loc = "ok" | "unknown" | "invalid" | "unsupported" | "error";
+/** A locate that answers each deck of a batch by itself. */
+const each =
+  (f: (id: string, text: string) => Promise<Loc>) =>
+  async (items: { deckId: string; location: string }[]): Promise<Map<string, Loc>> =>
+    new Map(
+      await Promise.all(items.map(async (i) => [i.deckId, await f(i.deckId, i.location)] as const)),
+    );
+
 describe("a new deck is done when Decks has it (T-294)", () => {
   it("goes registered, labelled, waiting for Decks, done, and writes the label as text", async () => {
     const w = world((c) => created(c));
     const asked: { id: string; text: string; at: number }[] = [];
     let unknown = 3;
-    w.kfc.locate = (id, text) => {
+    w.kfc.locate = each((id, text) => {
       asked.push({ id, text, at: w.clock() });
       return Promise.resolve(unknown-- > 0 ? "unknown" : "ok");
-    };
+    });
     const q = w.make();
     const stages: (string | null)[] = [];
     q.onChange(() => stages.push(q.queue()[0]?.stage ?? null));
@@ -1945,10 +1954,10 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     const w = world((c) => created(c));
     let release = () => {};
     const gate = new Promise<void>((r) => (release = r));
-    w.kfc.locate = async () => {
+    w.kfc.locate = each(async () => {
       await gate;
       return "ok";
-    };
+    });
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.scan(codeN(2), add);
@@ -1966,10 +1975,10 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     const w = world((c) => created(c));
     let mode: "unknown" | "ok" = "unknown";
     let polls = 0;
-    w.kfc.locate = () => {
+    w.kfc.locate = each(() => {
       polls++;
       return Promise.resolve(mode);
-    };
+    });
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
@@ -1985,7 +1994,7 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     const v = world((c) => created(c));
     const a = v.make();
     let n = 0;
-    v.kfc.locate = () => Promise.resolve(++n < 3 ? "unknown" : "ok");
+    v.kfc.locate = each(() => Promise.resolve(++n < 3 ? "unknown" : "ok"));
     await a.scan(codeN(2), add);
     await new Promise((r) => setTimeout(r, 5));
     const stored = v.kv.data["scan.queue"] as { wait?: unknown }[];
@@ -1998,7 +2007,7 @@ describe("a new deck is done when Decks has it (T-294)", () => {
 
   it("is done at once on a server without the locations route", async () => {
     const w = world((c) => created(c));
-    w.kfc.locate = () => Promise.resolve("unsupported");
+    w.kfc.locate = each(() => Promise.resolve("unsupported"));
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
@@ -2008,10 +2017,10 @@ describe("a new deck is done when Decks has it (T-294)", () => {
   it("does not wait when File away is off", async () => {
     const w = world((c) => created(c));
     let asked = 0;
-    w.kfc.locate = () => {
+    w.kfc.locate = each(() => {
       asked++;
       return Promise.resolve("unknown");
-    };
+    });
     const q = w.make();
     await q.scan(codeN(1), { mode: "add", fileAway: false });
     await q.idle();
@@ -2129,5 +2138,128 @@ describe("the account of a scan on the status (T-295)", () => {
     await q.scan(codeN(1), add);
     await q.idle();
     expect(failed).toBe(1);
+  });
+});
+
+describe("the limits of kf.c on the waiting polls (decks 21e5375)", () => {
+  it("sends one batch for all the waiting decks, never one request each", async () => {
+    const w = world((c) => created(c));
+    const sizes: number[] = [];
+    let open = false;
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    w.kfc.locate = async (items) => {
+      sizes.push(items.length);
+      await gate;
+      open = true;
+      return new Map(items.map((i) => [i.deckId, "ok"] as const));
+    };
+    const q = w.make();
+    for (let i = 1; i <= 6; i++) {
+      await q.scan(codeN(i), add);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    release();
+    await q.idle();
+    expect(open).toBe(true);
+    // The first poll may go out before the others are registered: never more than one per cycle.
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(6);
+    expect(sizes.length).toBeLessThan(6);
+    expect(q.queue().every((i) => i.status === "owned")).toBe(true);
+  });
+
+  it("backs off the whole loop on a 429 with Retry-After, and does not count it as a poll", async () => {
+    const { HttpError } = await import("../src/http.ts");
+    const w = world((c) => created(c));
+    const at: number[] = [];
+    let n = 0;
+    w.kfc.locate = (items) => {
+      at.push(w.clock());
+      if (++n <= 3) {
+        const e = new HttpError(429, "https://decks.keyforge.cards/api/amasser/locations", null);
+        e.retryAfterMs = n === 1 ? 90_000 : 0;
+        return Promise.reject(e);
+      }
+      return Promise.resolve(new Map(items.map((i) => [i.deckId, "unknown"] as const)));
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    // Three 429s, then 12 polls that found no deck: the 429s did not use up the 12.
+    expect(at).toHaveLength(3 + 12);
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(90_000);
+    // With no Retry-After it waits at least 30 s, and doubles when it repeats.
+    expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(60_000);
+    expect(q.queue()[0]).toMatchObject({ status: "error", stage: "waiting" });
+  });
+
+  it("stops after repeated 429s and keeps the decks waiting", async () => {
+    const { HttpError } = await import("../src/http.ts");
+    const w = world((c) => created(c));
+    let n = 0;
+    w.kfc.locate = () => {
+      n++;
+      return Promise.reject(new HttpError(429, "https://decks.keyforge.cards/x", null));
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(n).toBe(6);
+    expect(q.queue()[0]?.status).toBe("waiting");
+    expect(q.status().banner).toContain("busy");
+  });
+
+  it("ends a deck with invalid text as an error, not a poll forever", async () => {
+    const w = world((c) => created(c));
+    w.kfc.locate = async (items) => new Map(items.map((i) => [i.deckId, "invalid"] as const));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "error" });
+    expect(q.queue()[0]?.message).toContain("location text");
+  });
+});
+
+describe("Kfc.locate under the limits", () => {
+  const sign = () => ({
+    json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+  });
+
+  it("splits 450 decks into batches of 200, and reads invalid", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("PUT", /\/api\/amasser\/locations$/, (r) => ({
+        json: {
+          results: (r.body as { items: { deckId: string }[] }).items.map((i) => ({
+            deckId: i.deckId,
+            result: i.deckId === "d0" ? "invalid" : "ok",
+          })),
+        },
+      }));
+    const items = Array.from({ length: 450 }, (_, i) => ({ deckId: `d${i}`, location: "B1" }));
+    const out = await new Kfc(net.fetch, Date.now, 1).locate("r", items);
+    expect(net.calls.filter((c) => c.method === "PUT")).toHaveLength(3);
+    expect(out.size).toBe(450);
+    expect(out.get("d0")).toBe("invalid");
+  });
+
+  it("does not retry a 429 inside, and gives the Retry-After to the caller", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("PUT", /\/api\/amasser\/locations$/, () => ({
+        status: 429,
+        json: {},
+        headers: { "retry-after": "42" },
+      }));
+    const err = await new Kfc(net.fetch, Date.now, 1)
+      .locate("r", [{ deckId: "a", location: "B1" }])
+      .catch((e: unknown) => e);
+    expect(net.calls.filter((c) => c.method === "PUT")).toHaveLength(1);
+    expect((err as { status: number; retryAfterMs: number }).status).toBe(429);
+    expect((err as { retryAfterMs: number }).retryAfterMs).toBe(42_000);
   });
 });
