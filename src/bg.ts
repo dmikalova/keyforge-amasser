@@ -2,6 +2,8 @@ import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
 import { desktopEngine } from "./engine/scan.ts";
 import { AuthError, type Fetch, HttpError, sleep } from "./http.ts";
+import { importEngine } from "./engine/import.ts";
+import { ImportQueue } from "./import/queue.ts";
 import { type ScanOpts, ScanQueue, type ScanSettings } from "./scan/queue.ts";
 import { codePart, errorFields, type LogFields, route, siteOf } from "./log.ts";
 import { buildReport, type ErrorReport } from "./report.ts";
@@ -184,6 +186,16 @@ const scanQueue = new ScanQueue({
   now: Date.now,
   sleep: keepAlive,
 });
+const importQueue = new ImportQueue({
+  kv: chrome.storage.local as unknown as KV,
+  paced: (fn) => scanQueue.paced(fn),
+  deckForCode: (code) => new Mv(f).deckForCode(code),
+  locate: async (items) => kfc.locate(await kfcToken(), items),
+  now: Date.now,
+  sleep: keepAlive,
+});
+const importEngineApi = importEngine(importQueue);
+void importQueue.load();
 const scanEngine = desktopEngine(scanQueue, {
   get: scanSettings,
   set: (s) => store.setMeta("scanSettings", s),
@@ -642,6 +654,14 @@ const handle = async (r: Request): Promise<unknown> => {
       return { ok: true };
     case "SCAN_STATUS":
       return scanEngine.status();
+    case "IMPORT_ARCHIVIST_PARSE":
+      return importEngineApi.parse(r.text, r.separator);
+    case "IMPORT_ARCHIVIST_START":
+      return importEngineApi.start(r.text, r.separator);
+    case "IMPORT_ARCHIVIST_STATUS":
+      return importEngineApi.status();
+    case "IMPORT_ARCHIVIST_CANCEL":
+      return importEngineApi.cancel();
     case "SCAN_SETTINGS":
       return scanEngine.scanSettings(r.settings as ScanSettings | undefined);
     case "CLONE_LINK":

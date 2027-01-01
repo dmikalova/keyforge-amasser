@@ -127,6 +127,10 @@ export type Request =
   | { type: "SCAN_DISMISS_ALL" }
   | { type: "SCAN_STATUS" }
   | { type: "SCAN_SETTINGS"; settings?: unknown }
+  | { type: "IMPORT_ARCHIVIST_PARSE"; text: unknown; separator?: unknown }
+  | { type: "IMPORT_ARCHIVIST_START"; text: unknown; separator?: unknown }
+  | { type: "IMPORT_ARCHIVIST_STATUS" }
+  | { type: "IMPORT_ARCHIVIST_CANCEL" }
   | { type: "CLONE_LINK"; copyId: string; to: unknown }
   | { type: "CLONES_UNLINKED" };
 

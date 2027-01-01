@@ -1056,6 +1056,11 @@ export class ScanQueue {
   // and of linkClone keep the gap.
   private mvLock: Promise<unknown> = Promise.resolve();
 
+  /** Paced runs an MV call at the shared pace, for the import of the Archivist file. */
+  paced<T>(fn: () => Promise<T>): Promise<T> {
+    return this.mvCall(fn);
+  }
+
   private mvCall<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.mvLock.then(async () => {
       const gap = this.state.lastMv + this.state.wait - this.d.now();

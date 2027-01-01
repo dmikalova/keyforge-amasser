@@ -9,4 +9,6 @@ export const capabilities: readonly string[] = [
   "locations",
   "scan-name",
   "scan-dismiss-all",
+  "scan-stage",
+  "import-archivist",
 ];
