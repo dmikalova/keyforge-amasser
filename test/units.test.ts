@@ -209,6 +209,29 @@ describe("Kfc", () => {
     expect(net.calls.filter((c) => c.url.endsWith("/mine"))).toHaveLength(1);
   });
 
+  it("retries a PUT on a 503 but not on a 504, and keeps the 429 budget", async () => {
+    const net = access(new FakeFetch());
+    let n = 0;
+    net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => {
+      n++;
+      return { status: 504 };
+    });
+    await expect(new Kfc(net.fetch, Date.now, 1).setSettings("r", {} as never)).rejects.toThrow(
+      "504",
+    );
+    expect(n).toBe(1);
+
+    const mix = access(new FakeFetch());
+    let m = 0;
+    mix.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => {
+      m++;
+      return { status: m <= 2 ? 503 : 429 };
+    });
+    await expect(new Kfc(mix.fetch, Date.now, 1).settings("r")).rejects.toThrow("429");
+    // 2 tries of 503, then 6 tries of 429.
+    expect(m).toBe(8);
+  });
+
   it("revokes with the refresh token", async () => {
     const net = new FakeFetch();
     net.on("POST", "https://login.keyforge.cards/api/extension/revoke", () => ({ status: 204 }));
