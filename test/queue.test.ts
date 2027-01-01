@@ -984,7 +984,8 @@ describe("taken ranges of kf.c", () => {
     const first = await q.scan(codeN(1), add);
     await q.idle();
     expect(q.queue().find((i) => i.id === first.id)?.slot).toBe("B102");
-    // kf.c frees B101 (no copy here holds it): the next run sees it.
+    // kf.c frees B101 (no copy here holds it): the next run sees it, after the read has aged.
+    w.advance(61_000);
     w.takenNow.v = new Map([
       [
         "B1",
@@ -1618,6 +1619,8 @@ describe("quick scans, reset and a new account", () => {
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
+    // The read of the texts is 60 s old: the refile reads again, and waits at the gate.
+    w.advance(61_000);
     w.takenGate.p = new Promise<void>(() => {});
     void q.scan(codeN(1), refile);
     await tick();
@@ -2572,5 +2575,131 @@ describe("one shared timer for the waiting decks (review)", () => {
     await q.scan(codeN(1), add);
     await q.idle();
     expect(polls).toBe(12);
+  });
+});
+
+describe("a failed read of the texts (review)", () => {
+  const real = JSON.stringify({
+    v: 2,
+    groups: [
+      {
+        primary: { kind: "letters", from: "A", to: "A" },
+        secondary: { from: 1, to: 2 },
+        capacity: 100,
+      },
+      {
+        primary: { kind: "letters", from: "C", to: "C" },
+        secondary: { from: 1, to: 5 },
+        capacity: 100,
+      },
+    ],
+  });
+
+  it("reuses the last good texts, so that an imported label is not handed out twice", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = real;
+    w.settings.fillGaps = true;
+    w.textsNow.v = ["A100", "A101"];
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe("A102");
+    // The read fails (a 429 on a late page): the imported texts A100 and A101 still count.
+    w.advance(61_000);
+    w.textsNow.v = new Error("429");
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue()[1]?.slot).toBe("A103");
+  });
+
+  it("leaves a deck unfiled when the server serves texts but none could be read", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = real;
+    w.textsNow.v = [];
+    const first = w.make();
+    await first.scan(codeN(1), add);
+    await first.idle();
+    // The extension restarted, and the read fails: no blind pick.
+    w.textsNow.v = new Error("timeout");
+    const q = w.make();
+    await q.scan(codeN(2), add);
+    await q.idle();
+    const item = q.queue().at(-1);
+    expect(item?.slot).toBeNull();
+    expect(item?.message).toBe("Could not read your locations from keyforge.cards, try again");
+    expect(item?.status).toBe("owned");
+    // It reads again soon, and the next scan is filed.
+    w.textsNow.v = [];
+    w.advance(11_000);
+    await q.scan(codeN(3), add);
+    await q.idle();
+    expect(q.queue().at(-1)?.slot).toBe("A101");
+  });
+
+  it("still files locally when the server never served texts and the read fails", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = real;
+    w.textsNow.v = new Error("down");
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe("A100");
+  });
+
+  it("reads the texts again only after a minute, or after a sync", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = real;
+    w.textsNow.v = [];
+    const q = w.make();
+    for (const n of [1, 2, 3]) {
+      await q.scan(codeN(n), add);
+      await q.idle();
+    }
+    expect(w.textsNow.reads).toBe(1);
+    w.advance(61_000);
+    await q.scan(codeN(4), add);
+    await q.idle();
+    expect(w.textsNow.reads).toBe(2);
+    await q.sync();
+    await q.scan(codeN(5), add);
+    await q.idle();
+    expect(w.textsNow.reads).toBe(3);
+  });
+
+  it("does not split thousands of texts again for each pick", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = real;
+    w.textsNow.v = Array.from({ length: 20_000 }, (_, i) => `Shelf ${i}`);
+    const q = w.make();
+    const t0 = performance.now();
+    for (let n = 1; n <= 12; n++) {
+      await q.scan(codeN(n), add);
+    }
+    await q.idle();
+    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(q.queue().at(-1)?.slot).toBe("A111");
+  });
+});
+
+describe("Kfc.locationTexts on a 429", () => {
+  it("waits for the Retry-After of a page and reads it again", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    let hits = 0;
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+        json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+      }))
+      .on("GET", /\/api\/amasser\/locations\?limit=500$/, () => ({
+        json: { items: [{ deckId: "a", location: "A100", clones: [] }], next: "a" },
+      }))
+      .on("GET", /\/api\/amasser\/locations\?limit=500&after=a$/, () =>
+        ++hits === 1
+          ? { status: 429, json: {}, headers: { "retry-after": "0" } }
+          : { json: { items: [{ deckId: "b", location: "A101", clones: [] }], next: null } },
+      );
+    const out = await new Kfc(net.fetch, Date.now, 1).locationTexts("r");
+    expect(out).toEqual(["A100", "A101"]);
+    expect(hits).toBe(2);
   });
 });

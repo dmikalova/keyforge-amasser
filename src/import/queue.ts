@@ -155,7 +155,7 @@ export class ImportQueue {
   }
 
   private wake(): void {
-    for (const done of [...this.naps]) {
+    for (const done of this.naps) {
       done();
     }
   }

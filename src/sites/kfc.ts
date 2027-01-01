@@ -101,6 +101,9 @@ export const locationBatches = (items: LocationItem[]): LocationItem[][] => {
 /** The answer for one deck: ok, unknown (kf.c has no such claimed deck), unsupported (no route) or error. */
 export type LocateResult = "ok" | "unknown" | "invalid" | "unsupported" | "error";
 
+/** The time of one page of the location texts (ms). */
+export const locationPageMs = 10_000;
+
 /** The most pages of one read of the location texts (500 decks each). */
 export const maxLocationPages = 40;
 
@@ -452,18 +455,28 @@ export class Kfc {
     for (let page = 0; page < maxLocationPages; page++) {
       const q = after === "" ? "?limit=500" : `?limit=500&after=${encodeURIComponent(after)}`;
       let r: unknown;
-      try {
-        r = await this.api(
-          refresh,
-          "GET",
-          `/api/amasser/locations${q}`,
-          signal ?? AbortSignal.timeout(this.takenMs),
-        );
-      } catch (e) {
-        if (e instanceof HttpError && e.status === 404 && page === 0) {
-          return null;
+      for (let tries = 1; ; tries++) {
+        try {
+          // A page has its own time. A 429 is not retried inside: its Retry-After is waited for here.
+          r = await this.api(
+            refresh,
+            "GET",
+            `/api/amasser/locations${q}`,
+            signal ?? AbortSignal.timeout(locationPageMs),
+            undefined,
+            false,
+          );
+          break;
+        } catch (e) {
+          if (e instanceof HttpError && e.status === 404 && page === 0) {
+            return null;
+          }
+          if (e instanceof HttpError && e.status === 429 && tries < 3) {
+            await sleep(Math.min(e.retryAfterMs ?? 5_000, 60_000), signal);
+            continue;
+          }
+          throw e;
         }
-        throw e;
       }
       const o = obj(r);
       if (!Array.isArray(o["items"]) || !("next" in o)) {

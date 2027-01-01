@@ -185,6 +185,8 @@ interface State {
   /** The copies that were merged away and that kf.c must delete. */
   deleted: string[];
   banner: string;
+  /** True once kf.c served its location texts: a failed read with no good texts leaves a deck unfiled. */
+  textsWork?: boolean;
   /** No poll of Decks before this time (ms): a 429 of kf.c set it. */
   decksPause?: number;
 }
@@ -212,9 +214,21 @@ const idle = (): State => ({
 /** The Location texts of kf.c, as the source of the taken slots. */
 interface Texts {
   texts: string[];
+  /** The slots among the texts for one layout, made once for each read (not for each pick). */
+  used?: { layout: string; slots: Set<string> };
 }
 
-const isTexts = (v: Taken | Texts | null): v is Texts => v !== null && "texts" in v;
+/** A read of the texts that failed, when the server serves them and none was read yet. */
+const unreadable = "unreadable";
+type Source = Taken | Texts | null | typeof unreadable;
+
+const isTexts = (v: Source): v is Texts => v !== null && v !== unreadable && "texts" in v;
+
+/** A read of the texts is used for this long (ms) unless a sync or a reset needs a new one. The server allows 120 reads a minute. */
+const textsFreshMs = 60_000;
+
+/** A failed read is tried again after this time (ms). */
+const textsRetryMs = 10_000;
 
 const isMvAuth = (e: AuthError): boolean => e.url.includes("keyforgegame.com");
 
@@ -223,9 +237,13 @@ export class ScanQueue {
   private copies = new Map<string, Copy>();
   /** The taken ranges of kf.c, the last that were read, and whether to read them again. */
   private takenStale = true;
-  private takenRead: Promise<Taken | Texts | null> = Promise.resolve(null);
+  private takenRead: Promise<Source> = Promise.resolve(null);
   /** True once the server gave its location texts: box and pos are not sent any more. */
   private textsWork = false;
+  /** When the texts were read last, whether a sync or reset needs a new read, and the last good texts. */
+  private takenAt = Number.NEGATIVE_INFINITY;
+  private takenMust = false;
+  private goodTexts: Texts | null = null;
   /** One filing at a time: a pick must not interleave with another pick. */
   private chain: Promise<unknown> = Promise.resolve();
   /** The time of the last sync with kf.c, to run one at most every syncEvery ms. */
@@ -391,6 +409,8 @@ export class ScanQueue {
     this.copies = new Map();
     this.takenRead = Promise.resolve(null);
     this.takenStale = true;
+    this.takenMust = true;
+    this.goodTexts = null;
     this.state = idle();
     this.paused = false;
     this.loaded = Promise.resolve();
@@ -408,6 +428,8 @@ export class ScanQueue {
     this.copies = new Map();
     this.takenRead = Promise.resolve(null);
     this.takenStale = true;
+    this.takenMust = true;
+    this.goodTexts = null;
     this.state.deleted = [];
     this.state.lastSlot = null;
     await this.save();
@@ -821,6 +843,12 @@ export class ScanQueue {
     }
     // Every await is above this line: the used set and the pick see one state.
     const source = await this.takenRanges();
+    // The server serves the texts but none could be read yet: a blind pick could give a slot that
+    // an imported text holds. The deck stays unfiled.
+    if (source === unreadable) {
+      e.item.message = "Could not read your locations from keyforge.cards, try again";
+      return null;
+    }
     const taken = source === null || isTexts(source) ? null : source;
     const used = new Set<string>();
     for (const c of this.copies.values()) {
@@ -836,11 +864,19 @@ export class ScanQueue {
     // The texts of kf.c are the taken slots: a text that the layout can split is in use (clones
     // too). Free text and old labels are ignored.
     if (source !== null && isTexts(source)) {
-      for (const t of source.texts) {
-        const text = t.trim();
-        if (text !== "" && splitSlot(boxes, text) !== null) {
-          used.add(text);
+      // splitSlot over thousands of texts is slow: once for each read and layout.
+      if (source.used?.layout !== s.layout) {
+        const slots = new Set<string>();
+        for (const t of source.texts) {
+          const text = t.trim();
+          if (text !== "" && splitSlot(boxes, text) !== null) {
+            slots.add(text);
+          }
         }
+        source.used = { layout: s.layout, slots };
+      }
+      for (const slot of source.used.slots) {
+        used.add(slot);
       }
     }
     const reserved = e.opts.reservedBox ?? "";
@@ -868,26 +904,35 @@ export class ScanQueue {
    * failed read, or a server without the route, gives null: the queue then
    * uses its own copies, and the scan goes on.
    */
-  private takenRanges(): Promise<Taken | Texts | null> {
-    if (this.takenStale) {
+  private takenRanges(): Promise<Source> {
+    const age = this.d.now() - this.takenAt;
+    if (this.takenStale && (this.takenMust || age >= textsFreshMs)) {
       this.takenStale = false;
+      this.takenMust = false;
+      this.takenAt = this.d.now();
       const gen = this.gen;
       // One read at a time: a pick that comes while it is on its way waits for it.
-      this.takenRead = (async () => {
-        let got: Taken | Texts | null = null;
+      this.takenRead = (async (): Promise<Source> => {
+        let got: Source = null;
         try {
           const texts = (await this.d.kfc.locationTexts?.()) ?? null;
           if (texts !== null) {
             got = { texts };
             if (gen === this.gen) {
               this.textsWork = true;
+              this.state.textsWork = true;
+              this.goodTexts = got;
             }
           } else {
             // An old server has no texts route: its ranges are the taken slots.
             got = await this.d.kfc.taken();
           }
         } catch {
-          got = null;
+          // A failed read: the last good texts stand in. Without them, and with a server that
+          // serves texts, a pick would be blind. Try the read again soon.
+          this.takenAt = this.d.now() - textsFreshMs + textsRetryMs;
+          this.takenStale = true;
+          got = this.goodTexts ?? (this.state.textsWork === true ? unreadable : null);
         }
         // The account changed while the read was on its way: its ranges are not ours.
         if (gen !== this.gen) {
@@ -1103,6 +1148,7 @@ export class ScanQueue {
     const signal = AbortSignal.timeout(this.d.syncBudgetMs ?? syncBudget);
     await this.pushDirty(signal);
     this.takenStale = true;
+    this.takenMust = true;
     const before = new Map([...this.copies].map(([id, c]) => [id, this.fp(c)]));
     const synced = new Set(
       [...this.copies.values()]
