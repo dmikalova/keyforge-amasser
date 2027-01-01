@@ -14,11 +14,16 @@ const kfcRetries = 6;
 /**
  * The most tries of a call that gets a 502, 503 or 504. The server is
  * overloaded or restarting: a short wait and a new try mostly works. Only a
- * read or a full replace is tried again, so no try repeats a change.
+ * read is tried again on all three. A PUT is tried again only on 502 and 503,
+ * which mean that the server did not take the change: a 504 may hide a
+ * change that went through, and the try would repeat it.
  */
 const kfcServerTries = 3;
+/** The wait of a server try, at most, times the try: the callers have short timeouts. */
+const serverWaitMs = 500;
 const retryableServer = (method: string, status: number): boolean =>
-  (method === "GET" || method === "PUT") && (status === 502 || status === 503 || status === 504);
+  (method === "GET" && (status === 502 || status === 503 || status === 504)) ||
+  (method === "PUT" && (status === 502 || status === 503));
 
 export interface KfcUser {
   id: string;
@@ -190,6 +195,7 @@ export class Kfc {
   ): Promise<unknown> {
     const start = this.now();
     let server = 0;
+    let limited = 0;
     for (let attempt = 1; ; attempt++) {
       const token = await this.token(refresh, signal);
       try {
@@ -205,23 +211,28 @@ export class Kfc {
           signal: signal ?? null,
         });
       } catch (e) {
+        if (e instanceof HttpError) {
+          e.tries = attempt;
+          e.ms = this.now() - start;
+        }
         if (
           e instanceof HttpError &&
           retryableServer(method, e.status) &&
           ++server < kfcServerTries
         ) {
-          await sleep(this.retryMs * server, signal);
+          try {
+            await sleep(Math.min(this.retryMs, serverWaitMs) * server, signal);
+          } catch {
+            // A timeout or a cancel during the wait: keep the answer of the server.
+            throw e;
+          }
           continue;
         }
         // decks.keyforge.cards allows 60 writes a minute after a burst of 30.
-        if (!(e instanceof HttpError) || e.status !== 429 || !retry429 || attempt >= kfcRetries) {
-          if (e instanceof HttpError) {
-            e.tries = attempt;
-            e.ms = this.now() - start;
-          }
+        if (!(e instanceof HttpError) || e.status !== 429 || !retry429 || ++limited >= kfcRetries) {
           throw e;
         }
-        await sleep(this.retryMs * attempt, signal);
+        await sleep(this.retryMs * limited, signal);
       }
     }
   }
