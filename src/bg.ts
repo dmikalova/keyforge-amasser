@@ -2,6 +2,7 @@ import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
 import { desktopEngine } from "./engine/scan.ts";
 import { AuthError, type Fetch, HttpError, sleep } from "./http.ts";
+import { scanAccountReader } from "./scan/account.ts";
 import { importEngine } from "./engine/import.ts";
 import { ImportQueue } from "./import/queue.ts";
 import { type ScanOpts, ScanQueue, type ScanSettings } from "./scan/queue.ts";
@@ -448,6 +449,12 @@ const dokFeatures = async (): Promise<DokFeatures> => {
   return { notes: f.notes, tags: f.tags };
 };
 
+const scanAccount = scanAccountReader({
+  token: async () => ((await hasAccess("mv")) ? engineMvToken() : null),
+  accounts: () => store.accounts("mv"),
+  whoami: (token) => new Mv(f).whoami(token),
+});
+
 const state = async (): Promise<State> => {
   const settings = await store.settings();
   return {
@@ -474,6 +481,7 @@ const state = async (): Promise<State> => {
     lastReport: (await store.meta<ErrorReport>("lastReport")) ?? null,
     access: await accessAll(),
     connecting: await engine.connectPending(),
+    scanAccount: await scanAccount(),
   };
 };
 

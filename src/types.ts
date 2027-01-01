@@ -173,6 +173,8 @@ export interface State {
   needsSignIn: ("dok" | "tco")[];
   /** Whether a keyforge.cards connect waits for the running sync: poll the state until it is false. */
   connecting: boolean;
+  /** The Master Vault account that a scan registers to (no token), or null when none is signed in. */
+  scanAccount: { id: string; name: string } | null;
 }
 
 export const accountKey = (a: { site: Site; id: string }): string => `${a.site}:${a.id}`;
