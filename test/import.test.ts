@@ -52,6 +52,13 @@ const world = () => {
     poison: "",
     /** Called at the start of each deckForCode call: a test can hold it. */
     hold: null as Promise<void> | null,
+    /** The most items that the fake takes in one request (a 400 above it). */
+    maxItems: 200,
+    /** The time of each locate call. */
+    at: [] as number[],
+    /** While set, a sleep never ends, like a 10 minute pause. */
+    sleepHold: false,
+    maxRequests: undefined as number | undefined,
   };
   const make = () =>
     new ImportQueue({
@@ -74,10 +81,11 @@ const world = () => {
       },
       locate: (items) => {
         w.writes.push(items);
+        w.at.push(t);
         const raw = items as unknown as { clone?: unknown }[];
         if (
           items.length === 0 ||
-          items.length > 200 ||
+          items.length > w.maxItems ||
           JSON.stringify({ items }).length > 64 * 1024 ||
           raw.some((i) => i.clone !== undefined && typeof i.clone !== "number") ||
           items.some((i) => w.poison !== "" && i.location === w.poison)
@@ -125,9 +133,13 @@ const world = () => {
       now: () => t,
       sleep: (ms) => {
         w.slept.push(ms);
+        if (w.sleepHold) {
+          return new Promise<void>(() => {});
+        }
         t += ms;
         return Promise.resolve();
       },
+      ...(w.maxRequests === undefined ? {} : { maxRequests: w.maxRequests }),
     });
   return { w, make };
 };
@@ -311,19 +323,133 @@ describe("the Archivist import", () => {
     ]);
   });
 
-  it("splits a batch that the server refuses with a 400, and marks only the bad item", async () => {
+  it("splits a 400 once into halves, and goes on when the halves are taken", async () => {
     const { make, w } = world();
-    w.poison = "Poison 5";
-    const rows = Array.from({ length: 9 }, (_, i) => {
+    w.maxItems = 50;
+    const rows = Array.from({ length: 100 }, (_, i) => {
       w.known.add(uid(i + 1));
-      return line({ mv: uid(i + 1), label: i === 4 ? "Poison" : "Ok", pos: String(i + 1) });
+      return line({ mv: uid(i + 1), pos: String(i + 1) });
     });
     const q = make();
     await q.start(csv(...rows), "space");
     await q.idle();
-    expect(q.status()).toMatchObject({ state: "done", applied: 8, skipped: 1 });
-    expect(q.status().skippedList[0]?.reason).toContain("refused");
-    expect(w.texts.size).toBe(8);
+    expect(q.status()).toMatchObject({ state: "done", applied: 100 });
+    expect(w.writes.map((b) => b.length)).toEqual([100, 50, 50]);
+  });
+
+  it("stops after one split: 1000 decks that the server refuses cost 3 requests, not 2000", async () => {
+    const { make, w } = world();
+    w.maxItems = 0;
+    const rows = Array.from({ length: 1000 }, (_, i) => line({ mv: uid(i + 1), pos: String(i) }));
+    const q = make();
+    await q.start(csv(...rows), "space");
+    await q.idle();
+    expect(w.writes.length).toBeLessThanOrEqual(3);
+    expect(q.status()).toMatchObject({
+      state: "error",
+      message: "keyforge.cards refused the request",
+    });
+  });
+
+  it("makes its requests at least a second apart", async () => {
+    const { make, w } = world();
+    const rows = Array.from({ length: 450 }, (_, i) => {
+      w.known.add(uid(i + 1));
+      return line({ mv: uid(i + 1), pos: String(i) });
+    });
+    const q = make();
+    await q.start(csv(...rows), "space");
+    await q.idle();
+    expect(w.at).toHaveLength(5);
+    for (let i = 1; i < w.at.length; i++) {
+      expect((w.at[i] ?? 0) - (w.at[i - 1] ?? 0)).toBeGreaterThanOrEqual(1000);
+    }
+  });
+
+  it("stops a job that makes more requests than the cap", async () => {
+    const { make, w } = world();
+    w.maxRequests = 2;
+    const rows = Array.from({ length: 450 }, (_, i) => {
+      w.known.add(uid(i + 1));
+      return line({ mv: uid(i + 1), pos: String(i) });
+    });
+    const q = make();
+    await q.start(csv(...rows), "space");
+    await q.idle();
+    expect(w.writes).toHaveLength(2);
+    expect(q.status()).toMatchObject({
+      state: "error",
+      message: expect.stringContaining("Too many requests"),
+    });
+  });
+
+  it("keeps the last row of a deck when one row has the ID and an earlier row has the code", async () => {
+    const { make, w } = world();
+    w.known.add(uid(1));
+    w.codes.set("CODEX", uid(1));
+    const rows = [line({ code: "CODEX", label: "EARLY", pos: "1" })];
+    for (let i = 2; i <= 102; i++) {
+      const id = i === 102 ? 1 : i;
+      w.known.add(uid(id));
+      rows.push(line({ mv: uid(id), label: "L", pos: String(i) }));
+    }
+    const q = make();
+    await q.start(csv(...rows), "space");
+    await q.idle();
+    expect(w.texts.get(uid(1))).toBe("L 102");
+    expect(q.status().state).toBe("done");
+  });
+
+  it("cancels 30000 decks that wait for their codes in a moment", async () => {
+    const { make, w } = world();
+    w.hold = new Promise<void>(() => {});
+    const rows = Array.from({ length: 30_000 }, (_, i) =>
+      line({ code: `C${i}`, pos: String((i % 99) + 1) }),
+    );
+    const q = make();
+    const r = await q.start(csv(...rows), "space");
+    expect(r.ok).toBe(true);
+    const t0 = performance.now();
+    await q.cancel();
+    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(stored(w)).not.toContain('"c"');
+  }, 60_000);
+
+  it("ends a long pause at once on a cancel, and the next job runs", async () => {
+    const { make, w } = world();
+    w.known.add(uid(2));
+    w.known.add(uid(1));
+    w.kfc429 = 1;
+    w.retryAfter = 600_000;
+    w.sleepHold = true;
+    const q = make();
+    await q.start(csv(line({ mv: uid(1) })), "space");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(w.slept.some((ms) => ms >= 600_000)).toBe(true);
+    await q.cancel();
+    w.sleepHold = false;
+    const b = await q.start(csv(line({ mv: uid(2), label: "B", pos: "2" })), "space");
+    expect(b.ok).toBe(true);
+    await q.idle();
+    expect(w.texts.get(uid(2))).toBe("B 2");
+    expect(q.status()).toMatchObject({ state: "done", applied: 1 });
+  });
+
+  it("tries a staged job again when the extension starts, after a server that was too old", async () => {
+    const { make, w } = world();
+    w.mode = "unsupported";
+    w.known.add(uid(1));
+    const q = make();
+    await q.start(csv(line({ mv: uid(1), label: "S", pos: "1" })), "space");
+    await q.idle();
+    expect(q.status()).toMatchObject({ state: "needs-newer", pending: 1 });
+    expect(q.status().message).toContain("tries again when it starts");
+    w.mode = "normal";
+    const again = make();
+    await again.load();
+    await again.idle();
+    expect(again.status()).toMatchObject({ state: "done", applied: 1 });
+    expect(w.texts.get(uid(1))).toBe("S 1");
   });
 
   it("keeps a request under 64 KB and 200 items", async () => {

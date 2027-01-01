@@ -42,6 +42,12 @@ const maxClones = 50;
 /** The most that a stored job may weigh (JSON characters): the extension storage has about 10 MB. */
 export const maxStored = 3_000_000;
 
+/** The least time between two requests of one import (ms). */
+const putGapMs = 1_000;
+
+/** The most requests that one import makes (a 429 and a retry count too). */
+const maxRequests = 1_000;
+
 /** The resolved codes that wait in memory before the job is stored again. */
 const saveEvery = 25;
 
@@ -96,6 +102,8 @@ export interface ImportDeps {
   locate(items: LocationItem[]): Promise<Map<string, LocateResult>>;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** The most requests of one job (default 1000). */
+  maxRequests?: number;
 }
 
 const listMax = 200;
@@ -122,11 +130,34 @@ export class ImportQueue {
   private flushed = Number.NEGATIVE_INFINITY;
   /** The steps since the job was stored. */
   private unsaved = 0;
+  /** The requests of this job, and the time of the last one. */
+  private requests = 0;
+  private lastPut = Number.NEGATIVE_INFINITY;
+  /** The sleeps that a cancel, a reset or a new job ends at once. */
+  private naps = new Set<() => void>();
 
   private readonly d: ImportDeps;
 
   constructor(d: ImportDeps) {
     this.d = d;
+  }
+
+  // A sleep that wake() ends: a cancel must not wait for a 10 minute pause.
+  private nap(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        this.naps.delete(done);
+        resolve();
+      };
+      this.naps.add(done);
+      this.d.sleep(ms).then(done, done);
+    });
+  }
+
+  private wake(): void {
+    for (const done of [...this.naps]) {
+      done();
+    }
   }
 
   load(): Promise<void> {
@@ -136,6 +167,11 @@ export class ImportQueue {
       // A job that is not running holds no code (an older build may have left some).
       if (this.job !== null && this.job.state !== "running" && this.wipe(this.job)) {
         await this.save().catch(() => undefined);
+      }
+      // A server that was too old may be newer now: the staged texts try again.
+      if (this.job?.state === "needs-newer") {
+        this.job.state = "running";
+        this.job.message = "";
       }
       this.kick();
     })();
@@ -189,6 +225,8 @@ export class ImportQueue {
     }
     this.flushed = Number.NEGATIVE_INFINITY;
     this.unsaved = 0;
+    this.requests = 0;
+    this.wake();
     this.kick();
     return { ok: true, status: this.status() };
   }
@@ -289,16 +327,19 @@ export class ImportQueue {
    */
   private wipe(job: Job): boolean {
     let changed = false;
+    const keep: Item[] = [];
     for (const it of job.items) {
       if (it.c !== undefined) {
         delete it.c;
         changed = true;
       }
       if (it.d === undefined) {
-        job.items = job.items.filter((x) => x !== it);
         this.skip(job, it.n, it.l, "Not found before the import stopped");
+      } else {
+        keep.push(it);
       }
     }
+    job.items = keep;
     return changed;
   }
 
@@ -315,6 +356,7 @@ export class ImportQueue {
       if (job.state === "cancelled") {
         job.items = [];
       }
+      this.wake();
       await this.save();
     }
     return this.status();
@@ -324,6 +366,7 @@ export class ImportQueue {
   async reset(): Promise<void> {
     await this.load();
     this.job = null;
+    this.wake();
     await this.d.kv.remove([key]);
   }
 
@@ -438,7 +481,7 @@ export class ImportQueue {
         } else if (++tries >= maxFails) {
           return this.stop(job, "error", "Could not reach Master Vault");
         } else {
-          await this.d.sleep(10_000 * tries);
+          await this.nap(10_000 * tries);
         }
       }
     }
@@ -456,11 +499,28 @@ export class ImportQueue {
     return false;
   }
 
-  // Send the items. A batch that the server refuses (400) is split until the item that it refuses
-  // is alone: it is marked invalid and the rest goes on. It returns false when the job stops.
-  private async put(job: Job, items: LocationItem[]): Promise<Map<string, LocateResult> | false> {
+  // Send the items, at least a second after the last request. The server answers 400 only for the
+  // whole body (count, size, JSON): a per-item problem comes as "invalid". So a 400 is split once
+  // into halves, and a 400 again stops the job. It returns false when the job stops.
+  private async put(
+    job: Job,
+    items: LocationItem[],
+    depth = 0,
+  ): Promise<Map<string, LocateResult> | false> {
     let limited = 0;
     for (let fails = 0; this.live(job);) {
+      const gap = this.lastPut + putGapMs - this.d.now();
+      if (gap > 0) {
+        await this.nap(gap);
+        if (!this.live(job)) {
+          return false;
+        }
+      }
+      if (++this.requests > (this.d.maxRequests ?? maxRequests)) {
+        await this.stop(job, "error", "Too many requests for one import: start it again");
+        return false;
+      }
+      this.lastPut = this.d.now();
       try {
         return await this.d.locate(items);
       } catch (e) {
@@ -469,13 +529,13 @@ export class ImportQueue {
           return false;
         }
         if (e instanceof HttpError && (e.status === 400 || e.status === 413 || e.status === 422)) {
-          if (items.length === 1) {
-            const only = items[0] as LocationItem;
-            return new Map([[locKey(only.deckId, only.clone), "invalid"]]);
+          if (depth > 0 || items.length === 1) {
+            await this.stop(job, "error", "keyforge.cards refused the request");
+            return false;
           }
           const mid = Math.ceil(items.length / 2);
-          const a = await this.put(job, items.slice(0, mid));
-          const b = a === false ? false : await this.put(job, items.slice(mid));
+          const a = await this.put(job, items.slice(0, mid), 1);
+          const b = a === false ? false : await this.put(job, items.slice(mid), 1);
           return a === false || b === false ? false : new Map([...a, ...b]);
         }
         if (e instanceof HttpError && e.status === 429) {
@@ -484,7 +544,7 @@ export class ImportQueue {
             await this.stop(job, "error", "keyforge.cards is busy. Try again later");
             return false;
           }
-          await this.d.sleep(
+          await this.nap(
             Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
           );
           continue;
@@ -493,7 +553,7 @@ export class ImportQueue {
           await this.stop(job, "error", "Could not reach keyforge.cards");
           return false;
         }
-        await this.d.sleep(10_000 * fails);
+        await this.nap(10_000 * fails);
       }
     }
     return false;
@@ -501,11 +561,22 @@ export class ImportQueue {
 
   // Write the texts. It returns false when the job stops.
   private async write(job: Job, group: Item[]): Promise<boolean> {
-    // A later row of the same deck (found by a code) wins over an earlier one.
+    const gone = new Set<Item>();
+    const out = (x: Item, reason: string): void => {
+      gone.add(x);
+      this.skip(job, x.n, x.l, reason);
+    };
+    // Of one deck in the batch only the row with the highest line goes: the server takes the last
+    // item of a deck, and an earlier row (found by its code) must not win over a later one.
+    const top = new Map<string, number>();
+    for (const x of group) {
+      top.set(seenKey(x), Math.max(top.get(seenKey(x)) ?? -1, x.i));
+    }
     const send = group.filter((x) => {
-      const later = (job.seen[seenKey(x)] ?? -1) > x.i;
+      // A row that was written already, or a later row of the same batch, moved this deck.
+      const later = (job.seen[seenKey(x)] ?? -1) > x.i || (top.get(seenKey(x)) ?? x.i) > x.i;
       if (later) {
-        this.drop(job, x, "A later row moved this deck");
+        out(x, "A later row moved this deck");
       }
       return !later;
     });
@@ -525,23 +596,30 @@ export class ImportQueue {
       results = got;
     }
     if (send.some((x) => results.get(seenKey(x)) === "unsupported")) {
-      // The server has no route for the text yet: the decks stay staged.
-      return this.stop(job, "needs-newer", "Needs a newer Decks: the texts wait on this device");
+      // The server has no route for the text yet: the decks stay staged, and the import tries
+      // again the next time that the extension starts.
+      job.items = job.items.filter((x) => !gone.has(x));
+      return this.stop(
+        job,
+        "needs-newer",
+        "Needs a newer Decks. The texts stay on this device, and Amasser tries again when it starts.",
+      );
     }
     for (const x of send) {
       const res = results.get(seenKey(x));
       if (res === "ok") {
-        job.items = job.items.filter((y) => y !== x);
+        gone.add(x);
         job.applied++;
         job.seen[seenKey(x)] = x.i;
       } else if (res === "unknown") {
-        this.drop(job, x, "Not in your collection on keyforge.cards");
+        out(x, "Not in your collection on keyforge.cards");
       } else if (res === "invalid") {
-        this.drop(job, x, "keyforge.cards refused this text or deck ID");
+        out(x, "keyforge.cards refused this text or deck ID");
       } else {
-        this.drop(job, x, "keyforge.cards did not take this text");
+        out(x, "keyforge.cards did not take this text");
       }
     }
+    job.items = job.items.filter((x) => !gone.has(x));
     await this.save();
     return true;
   }
