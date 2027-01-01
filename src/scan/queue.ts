@@ -499,7 +499,7 @@ export class ScanQueue {
   }
 
   // One batch for the due decks. It returns null, or the wait of a 429 (0 when it has no Retry-After).
-  private async pollBatch(due: Entry[]): Promise<number | null | 0> {
+  private async pollBatch(due: Entry[]): Promise<number | null> {
     const gen = this.gen;
     const rows: { e: Entry; deckId: string; slot: string }[] = [];
     const settle: { e: Entry; result: "ok" | "unknown" | "invalid" | "unsupported" | "error" }[] =

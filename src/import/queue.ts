@@ -289,7 +289,7 @@ export class ImportQueue {
    */
   private wipe(job: Job): boolean {
     let changed = false;
-    for (const it of [...job.items]) {
+    for (const it of job.items) {
       if (it.c !== undefined) {
         delete it.c;
         changed = true;
