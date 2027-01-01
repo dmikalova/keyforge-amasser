@@ -11,6 +11,15 @@ export const amasserBase = "https://amasser.keyforge.cards";
 /** The most tries of a keyforge.cards call that gets a 429. */
 const kfcRetries = 6;
 
+/**
+ * The most tries of a call that gets a 502, 503 or 504. The server is
+ * overloaded or restarting: a short wait and a new try mostly works. Only a
+ * read or a full replace is tried again, so no try repeats a change.
+ */
+const kfcServerTries = 3;
+const retryableServer = (method: string, status: number): boolean =>
+  (method === "GET" || method === "PUT") && (status === 502 || status === 503 || status === 504);
+
 export interface KfcUser {
   id: string;
   name: string;
@@ -179,6 +188,8 @@ export class Kfc {
     /** False: a 429 throws at once (with its Retry-After), for a caller that paces itself. */
     retry429 = true,
   ): Promise<unknown> {
+    const start = this.now();
+    let server = 0;
     for (let attempt = 1; ; attempt++) {
       const token = await this.token(refresh, signal);
       try {
@@ -194,8 +205,20 @@ export class Kfc {
           signal: signal ?? null,
         });
       } catch (e) {
+        if (
+          e instanceof HttpError &&
+          retryableServer(method, e.status) &&
+          ++server < kfcServerTries
+        ) {
+          await sleep(this.retryMs * server, signal);
+          continue;
+        }
         // decks.keyforge.cards allows 60 writes a minute after a burst of 30.
         if (!(e instanceof HttpError) || e.status !== 429 || !retry429 || attempt >= kfcRetries) {
+          if (e instanceof HttpError) {
+            e.tries = attempt;
+            e.ms = this.now() - start;
+          }
           throw e;
         }
         await sleep(this.retryMs * attempt, signal);

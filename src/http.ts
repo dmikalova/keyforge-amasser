@@ -7,6 +7,10 @@ export class HttpError extends Error {
   readonly body: unknown;
   /** The Retry-After of a 429, in ms, or null. */
   retryAfterMs: number | null = null;
+  /** The calls made before this error, when the client retried; set by the client. */
+  tries = 1;
+  /** The time of all the tries, in ms; set by the client that retried. */
+  ms: number | null = null;
 
   constructor(status: number, url: string, body: unknown) {
     super(`${url}: HTTP ${status}`);

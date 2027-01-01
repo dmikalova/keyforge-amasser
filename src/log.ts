@@ -26,6 +26,8 @@ export interface LogFields {
   /** The HTTP status, or 0 when the request got no answer. */
   status?: number;
   ms?: number;
+  /** The calls of a request that was retried. */
+  tries?: number;
 }
 
 const hosts: [RegExp, Site][] = [
@@ -79,6 +81,7 @@ export const errorFields = (e: unknown): LogFields => {
       kind: e.status === 429 ? "rate-limit" : "http",
       status: e.status,
       route: route(e.url),
+      ...(e.tries > 1 && e.ms !== null ? { tries: e.tries, ms: e.ms } : {}),
     };
   }
   if (e instanceof TypeError) {

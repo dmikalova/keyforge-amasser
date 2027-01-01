@@ -11,6 +11,10 @@ export interface ReportError {
   status?: number;
   route?: string;
   deck?: string;
+  /** The time of the request in ms, with all its tries. */
+  ms?: number;
+  /** The calls of the request, when it was retried. */
+  tries?: number;
 }
 
 /**
@@ -55,6 +59,8 @@ export const buildReport = (
       if (e.kind !== undefined) out.kind = e.kind;
       if (e.status !== undefined) out.status = e.status;
       if (e.route !== undefined) out.route = e.route;
+      if (e.ms !== undefined) out.ms = Math.min(Math.max(Math.round(e.ms), 0), 600_000);
+      if (e.tries !== undefined) out.tries = Math.min(Math.max(Math.round(e.tries), 1), 99);
       // A deck ID is public deck data. Anything else in the field is dropped.
       if (e.deck !== undefined && uuid.test(e.deck)) out.deck = e.deck;
       return out;

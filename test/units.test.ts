@@ -185,6 +185,30 @@ describe("Kfc", () => {
     expect(net.calls.filter((c) => c.url.endsWith("/mine"))).toHaveLength(6);
   });
 
+  it("retries a 503 of a read, and keeps the tries and the time in the error", async () => {
+    const net = access(new FakeFetch());
+    let n = 0;
+    net.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () =>
+      ++n < 3 ? { status: 503 } : { json: { settings: null } },
+    );
+    expect(await new Kfc(net.fetch, Date.now, 1).settings("refresh")).toBeNull();
+    expect(n).toBe(3);
+
+    const bad = access(new FakeFetch());
+    bad.on("GET", "https://decks.keyforge.cards/api/amasser/settings", () => ({ status: 503 }));
+    const e = await new Kfc(bad.fetch, Date.now, 1).settings("refresh").catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(HttpError);
+    expect(bad.calls.filter((c) => c.url.endsWith("/settings"))).toHaveLength(3);
+    expect(errorFields(e)).toMatchObject({ kind: "http", status: 503, tries: 3 });
+  });
+
+  it("does not retry a 503 of a change that is not a replace", async () => {
+    const net = access(new FakeFetch());
+    net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 503 }));
+    await expect(new Kfc(net.fetch, Date.now, 1).mine("refresh", ["a"])).rejects.toThrow("503");
+    expect(net.calls.filter((c) => c.url.endsWith("/mine"))).toHaveLength(1);
+  });
+
   it("revokes with the refresh token", async () => {
     const net = new FakeFetch();
     net.on("POST", "https://login.keyforge.cards/api/extension/revoke", () => ({ status: 204 }));
