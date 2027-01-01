@@ -32,6 +32,8 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
   const tokenOk = { on: true };
   /** What kf.c answers for the taken ranges: ranges, null (no route) or an error. */
   const takenNow: { v: Taken | null | Error } = { v: null };
+  /** What kf.c answers for the location texts: texts, null (no route: an old server) or an error. */
+  const textsNow: { v: string[] | null | Error; reads: number } = { v: null, reads: 0 };
   /** While set, the read of the taken ranges waits for it. */
   const takenGate: { p: Promise<void> | null } = { p: null };
   /** Fail makes the copies read of kf.c throw, like a short or failed read. */
@@ -79,6 +81,13 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       }
       await copiesMode.gate;
       return snapshot;
+    }),
+    locationTexts: spy(async () => {
+      textsNow.reads++;
+      if (textsNow.v instanceof Error) {
+        throw textsNow.v;
+      }
+      return textsNow.v;
     }),
     taken: spy(async () => {
       await takenGate.p;
@@ -133,6 +142,7 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
     kv,
     tokenOk,
     takenNow,
+    textsNow,
     takenGate,
     copiesFail,
     copiesMode,
@@ -2337,5 +2347,176 @@ describe("Kfc.locate under the limits", () => {
     expect(net.calls.filter((c) => c.method === "PUT")).toHaveLength(1);
     expect((err as { status: number; retryAfterMs: number }).status).toBe(429);
     expect((err as { retryAfterMs: number }).retryAfterMs).toBe(42_000);
+  });
+});
+
+describe("the taken slots come from the Location texts (T-294)", () => {
+  // The real layout of the user: A1 holds 60 (sleeved), A2, B3-B4, C1-C5, D1-D6, E1-E6.
+  const real = JSON.stringify({
+    v: 2,
+    groups: [
+      {
+        primary: { kind: "letters", from: "A", to: "A" },
+        secondary: { from: 1, to: 2 },
+        capacity: 100,
+        perBox: { A1: 60 },
+      },
+      {
+        primary: { kind: "letters", from: "B", to: "B" },
+        secondary: { from: 3, to: 4 },
+        capacity: 100,
+      },
+      {
+        primary: { kind: "letters", from: "C", to: "C" },
+        secondary: { from: 1, to: 5 },
+        capacity: 100,
+      },
+      {
+        primary: { kind: "letters", from: "D", to: "D" },
+        secondary: { from: 1, to: 6 },
+        capacity: 100,
+      },
+      {
+        primary: { kind: "letters", from: "E", to: "E" },
+        secondary: { from: 1, to: 6 },
+        capacity: 100,
+      },
+    ],
+  });
+  const a1 = Array.from({ length: 60 }, (_, i) => `A1${String(i).padStart(2, "0")}`);
+
+  const scanOne = async (w: ReturnType<typeof world>, n = 1) => {
+    w.settings.layout = real;
+    const q = w.make();
+    await q.scan(codeN(n), add);
+    await q.idle();
+    return q;
+  };
+
+  it("counts the texts A100 to A159 as taken: the next deck goes to A200", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = a1;
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A200");
+  });
+
+  it("ignores a free text that the layout cannot split", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = ["C 24", "Shelf by the door", "", "A1", "zz9"];
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A100");
+  });
+
+  it("counts the text of a clone: it occupies a slot", async () => {
+    const w = world((c) => created(c));
+    // The Kfc client puts the main texts and the clone texts in one list.
+    w.textsNow.v = ["A100", "A101", "A102"];
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A103");
+  });
+
+  it("merges the texts with the slots of the local copies", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = ["A100"];
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A101");
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(q.queue()[1]?.slot).toBe("A102");
+  });
+
+  it("falls back to the taken ranges when the texts route answers 404", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = null;
+    w.takenNow.v = new Map([["A1", [[0, 9]]]]);
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A110");
+    expect(w.textsNow.reads).toBe(1);
+    // An old server still gets box and pos.
+    expect([...w.saved.values()][0]).toMatchObject({ box: "A1", pos: 10 });
+  });
+
+  it("stops sending box and pos once the server serves the texts", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = [];
+    const q = await scanOne(w);
+    const sent = [...w.saved.values()][0];
+    expect(sent?.slot).toBe("A100");
+    expect(sent?.box ?? null).toBeNull();
+    expect(sent?.pos ?? null).toBeNull();
+    expect(q.allCopies()[0]?.box).toBe("A1");
+  });
+
+  it("uses its own copies when the read of the texts fails, and never blocks the scan", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = new Error("timeout");
+    const q = await scanOne(w);
+    expect(q.queue()[0]).toMatchObject({ status: "owned", slot: "A100" });
+  });
+
+  it("reads the texts again after a sync, and uses what it reads", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = ["A100"];
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A101");
+    // Somebody filled more slots on the site: the next read after the sync sees them.
+    w.textsNow.v = ["A100", "A101", "A102", "A103", "A104"];
+    const before = w.textsNow.reads;
+    await q.sync();
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(w.textsNow.reads).toBeGreaterThan(before);
+    expect(q.queue().at(-1)?.slot).toBe("A105");
+  });
+});
+
+describe("Kfc.locationTexts", () => {
+  const sign = () => ({
+    json: { token: "jwt", expiresIn: 900, user: { id: "u", name: "Ada", username: "ada" } },
+  });
+
+  it("reads the pages, with the main texts and the clone texts", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const net = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("GET", /\/api\/amasser\/locations\?limit=500$/, () => ({
+        json: {
+          items: [
+            { deckId: "a", location: "A100", clones: [{ clone: 1, location: "A101" }] },
+            { deckId: "b", location: "", clones: [] },
+          ],
+          next: "b",
+        },
+      }))
+      .on("GET", /\/api\/amasser\/locations\?limit=500&after=b$/, () => ({
+        json: { items: [{ deckId: "c", location: "C 24", clones: [] }], next: null },
+      }));
+    expect(await new Kfc(net.fetch, Date.now, 1).locationTexts("r")).toEqual([
+      "A100",
+      "A101",
+      "C 24",
+    ]);
+  });
+
+  it("answers null on a 404, and throws on an odd body or more than 40 pages", async () => {
+    const { FakeFetch } = await import("./fakes.ts");
+    const { Kfc } = await import("../src/sites/kfc.ts");
+    const none = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("GET", /\/api\/amasser\/locations/, () => ({ status: 404, json: {} }));
+    expect(await new Kfc(none.fetch, Date.now, 1).locationTexts("r")).toBeNull();
+    const odd = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("GET", /\/api\/amasser\/locations/, () => ({ json: { nope: 1 } }));
+    await expect(new Kfc(odd.fetch, Date.now, 1).locationTexts("r")).rejects.toThrow("unexpected");
+    let n = 0;
+    const endless = new FakeFetch()
+      .on("POST", "https://login.keyforge.cards/api/extension/access", sign)
+      .on("GET", /\/api\/amasser\/locations/, () => ({
+        json: { items: [], next: `d${++n}` },
+      }));
+    await expect(new Kfc(endless.fetch, Date.now, 1).locationTexts("r")).rejects.toThrow("more");
+    expect(n).toBe(40);
   });
 });

@@ -101,6 +101,9 @@ export const locationBatches = (items: LocationItem[]): LocationItem[][] => {
 /** The answer for one deck: ok, unknown (kf.c has no such claimed deck), unsupported (no route) or error. */
 export type LocateResult = "ok" | "unknown" | "invalid" | "unsupported" | "error";
 
+/** The most pages of one read of the location texts (500 decks each). */
+export const maxLocationPages = 40;
+
 /** The most decks that one locations request carries. */
 export const maxLocations = 200;
 
@@ -433,6 +436,52 @@ export class Kfc {
       out.set(box, list);
     }
     return out;
+  }
+
+  /**
+   * LocationTexts reads the Location texts of all decks of the user (main
+   * texts and clone texts), page by page (GET /api/amasser/locations, 500 a
+   * page, at most 40 pages). The texts are the source of the taken slots. It
+   * returns null when the server has no such route (404: an old server).
+   * Other failures throw, and a read of more than 40 pages throws: the queue
+   * then uses its own copies.
+   */
+  async locationTexts(refresh: string, signal?: AbortSignal): Promise<string[] | null> {
+    const out: string[] = [];
+    let after = "";
+    for (let page = 0; page < maxLocationPages; page++) {
+      const q = after === "" ? "?limit=500" : `?limit=500&after=${encodeURIComponent(after)}`;
+      let r: unknown;
+      try {
+        r = await this.api(
+          refresh,
+          "GET",
+          `/api/amasser/locations${q}`,
+          signal ?? AbortSignal.timeout(this.takenMs),
+        );
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 404 && page === 0) {
+          return null;
+        }
+        throw e;
+      }
+      const o = obj(r);
+      if (!Array.isArray(o["items"]) || !("next" in o)) {
+        throw new Error("kf.c answered the locations with an unexpected body");
+      }
+      for (const it of o["items"]) {
+        const d = obj(it);
+        out.push(str(d["location"]));
+        for (const c of arr(d["clones"])) {
+          out.push(str(obj(c)["location"]));
+        }
+      }
+      after = str(o["next"]);
+      if (after === "") {
+        return out.filter((t) => t.trim() !== "");
+      }
+    }
+    throw new Error("kf.c has more location texts than one read takes");
   }
 
   /** DeleteCopy removes a copy that joined another copy of the same deck. */

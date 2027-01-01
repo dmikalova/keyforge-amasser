@@ -125,6 +125,11 @@ export interface KfcScan {
   /** The taken positions of each box that kf.c keeps, or null if it has none. */
   taken(): Promise<Taken | null>;
   /**
+   * All Location texts of the user, main and clones: the source of the taken slots. Null when the
+   * server has no such route (an old one): the queue then reads the taken ranges. Absent: same.
+   */
+  locationTexts?(): Promise<string[] | null>;
+  /**
    * Write the Location text of a deck. "unknown" means that kf.c does not have
    * the deck yet, "unsupported" that the server has no such route. Absent: unsupported.
    */
@@ -204,6 +209,13 @@ const idle = (): State => ({
   banner: "",
 });
 
+/** The Location texts of kf.c, as the source of the taken slots. */
+interface Texts {
+  texts: string[];
+}
+
+const isTexts = (v: Taken | Texts | null): v is Texts => v !== null && "texts" in v;
+
 const isMvAuth = (e: AuthError): boolean => e.url.includes("keyforgegame.com");
 
 export class ScanQueue {
@@ -211,7 +223,9 @@ export class ScanQueue {
   private copies = new Map<string, Copy>();
   /** The taken ranges of kf.c, the last that were read, and whether to read them again. */
   private takenStale = true;
-  private takenRead: Promise<Taken | null> = Promise.resolve(null);
+  private takenRead: Promise<Taken | Texts | null> = Promise.resolve(null);
+  /** True once the server gave its location texts: box and pos are not sent any more. */
+  private textsWork = false;
   /** One filing at a time: a pick must not interleave with another pick. */
   private chain: Promise<unknown> = Promise.resolve();
   /** The time of the last sync with kf.c, to run one at most every syncEvery ms. */
@@ -796,7 +810,8 @@ export class ScanQueue {
       this.takenStale = true;
     }
     // Every await is above this line: the used set and the pick see one state.
-    const taken = await this.takenRanges();
+    const source = await this.takenRanges();
+    const taken = source === null || isTexts(source) ? null : source;
     const used = new Set<string>();
     for (const c of this.copies.values()) {
       if (c.slot !== null && c !== copy) {
@@ -808,6 +823,16 @@ export class ScanQueue {
       used.add(copy.slot);
     }
     const boxes: Box[] = layout.boxes;
+    // The texts of kf.c are the taken slots: a text that the layout can split is in use (clones
+    // too). Free text and old labels are ignored.
+    if (source !== null && isTexts(source)) {
+      for (const t of source.texts) {
+        const text = t.trim();
+        if (text !== "" && splitSlot(boxes, text) !== null) {
+          used.add(text);
+        }
+      }
+    }
     const reserved = e.opts.reservedBox ?? "";
     const pick: Pick = nextSlot(
       boxes,
@@ -833,15 +858,24 @@ export class ScanQueue {
    * failed read, or a server without the route, gives null: the queue then
    * uses its own copies, and the scan goes on.
    */
-  private takenRanges(): Promise<Taken | null> {
+  private takenRanges(): Promise<Taken | Texts | null> {
     if (this.takenStale) {
       this.takenStale = false;
       const gen = this.gen;
       // One read at a time: a pick that comes while it is on its way waits for it.
       this.takenRead = (async () => {
-        let got: Taken | null = null;
+        let got: Taken | Texts | null = null;
         try {
-          got = await this.d.kfc.taken();
+          const texts = (await this.d.kfc.locationTexts?.()) ?? null;
+          if (texts !== null) {
+            got = { texts };
+            if (gen === this.gen) {
+              this.textsWork = true;
+            }
+          } else {
+            // An old server has no texts route: its ranges are the taken slots.
+            got = await this.d.kfc.taken();
+          }
         } catch {
           got = null;
         }
@@ -1439,7 +1473,8 @@ export class ScanQueue {
         return;
       }
       const sent = this.fp(copy, false);
-      await this.d.kfc.saveCopy(copy, signal);
+      // The server reads the slot from the text once it serves the texts: it needs no box and pos.
+      await this.d.kfc.saveCopy(this.textsWork ? { ...copy, box: null, pos: null } : copy, signal);
       // A change that came while the copy was on its way still has to go.
       copy.dirty = this.fp(copy, false) !== sent;
       copy.synced = true;

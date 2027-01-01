@@ -181,6 +181,17 @@ kf.c routes (keyforge-decks, all for the signed-in user only):
 - `POST /api/amasser/copies` → create or update copies with history.
 - `GET /api/amasser/copies?unlinked=1` → clones without a deck.
 
+### The taken slots come from the texts (T-294)
+
+kf.c keeps the Location as plain text, so the texts are the source of the taken
+slots. The queue reads `GET /api/amasser/locations` (500 decks a page, at most 40
+pages, main texts and clone texts), keeps the result for the run, and reads it again
+after a sync or a delete. A text that the layout can split (`splitSlot`, also a slot
+of a new box) counts as in use, merged with the slots of the local copies; free text
+is ignored. A failed read uses the local copies only and never blocks a scan. On a
+404 (an old server) the queue reads `/api/amasser/taken` as before and still sends
+`box` and `pos`; once the texts route works it stops sending them.
+
 ### The Archivist import (T-45)
 
 The Archivist ([the-archivist](https://jtrussell.me/the-archivist/), by
