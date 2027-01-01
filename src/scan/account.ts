@@ -24,7 +24,14 @@ export type ScanAccountState = "ok" | "no-access" | "signed-out" | "unknown";
 export interface ScanAccountInfo {
   scanAccount: ScanAccount | null;
   scanAccountState: ScanAccountState;
+  /**
+   * When this answer was made (ms). It only grows, also when the clock does not: the page drops an
+   * answer that is older than the one it has. 0 before the first answer.
+   */
+  scanAccountAt: number;
 }
+
+type Body = Omit<ScanAccountInfo, "scanAccountAt">;
 
 export interface ScanAccountDeps {
   /** Whether the host access of Master Vault is granted. */
@@ -75,10 +82,14 @@ export const scanAccountReader = (d: ScanAccountDeps): ScanAccountReader => {
   let last: { token: string | null; at: number; info: ScanAccountInfo; failed: boolean } | null =
     null;
   let flight: Promise<ScanAccountInfo> | null = null;
-  const unknown: ScanAccountInfo = { scanAccount: null, scanAccountState: "unknown" };
+  let flightForced = false;
+  let stamp = 0;
+  const unknown: Body = { scanAccount: null, scanAccountState: "unknown" };
 
   const ask = async (force: boolean): Promise<ScanAccountInfo> => {
-    const done = (token: string | null, info: ScanAccountInfo, failed = false) => {
+    const done = (token: string | null, body: Body, failed = false): ScanAccountInfo => {
+      stamp = Math.max(d.now(), stamp + 1);
+      const info = { ...body, scanAccountAt: stamp };
       last = { token, at: d.now(), info, failed };
       return info;
     };
@@ -116,24 +127,26 @@ export const scanAccountReader = (d: ScanAccountDeps): ScanAccountReader => {
     }
   };
 
-  // One call at a time: a burst of polls shares it.
+  // One call at a time: a burst of polls shares it, and a refresh joins a refresh that is on its way.
   const run = (force: boolean): Promise<ScanAccountInfo> => {
-    if (flight !== null && !force) {
+    if (flight !== null && (!force || flightForced)) {
       return flight;
     }
     const p = ask(force).finally(() => {
       if (flight === p) {
         flight = null;
+        flightForced = false;
       }
     });
     flight = p;
+    flightForced = force;
     return p;
   };
 
   return {
     get: () => run(false),
     refresh: () => run(true),
-    peek: () => last?.info ?? unknown,
+    peek: () => last?.info ?? { ...unknown, scanAccountAt: 0 },
     clear: () => {
       last = null;
     },

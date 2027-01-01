@@ -178,6 +178,8 @@ export interface State {
   scanAccount: { id: string; name: string } | null;
   /** Why scanAccount is null: no-access, signed-out or unknown; "ok" when it is set. */
   scanAccountState: "ok" | "no-access" | "signed-out" | "unknown";
+  /** When the answer was made (ms, only grows): the page drops an older answer. */
+  scanAccountAt: number;
 }
 
 export const accountKey = (a: { site: Site; id: string }): string => `${a.site}:${a.id}`;

@@ -7,9 +7,10 @@ import type { ScanAccountReader } from "../scan/account.ts";
 import type { ScanEngine, UnlinkedClone } from "./api.ts";
 
 const noAccount: ScanAccountReader = {
-  get: () => Promise.resolve({ scanAccount: null, scanAccountState: "unknown" }),
-  refresh: () => Promise.resolve({ scanAccount: null, scanAccountState: "unknown" }),
-  peek: () => ({ scanAccount: null, scanAccountState: "unknown" }),
+  get: () => Promise.resolve({ scanAccount: null, scanAccountState: "unknown", scanAccountAt: 0 }),
+  refresh: () =>
+    Promise.resolve({ scanAccount: null, scanAccountState: "unknown", scanAccountAt: 0 }),
+  peek: () => ({ scanAccount: null, scanAccountState: "unknown", scanAccountAt: 0 }),
   clear: () => {},
 };
 

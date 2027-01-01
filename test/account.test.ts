@@ -29,7 +29,7 @@ const authErr = () => new AuthError(401, "https://www.keyforgegame.com/api/users
 describe("the account behind the cookie", () => {
   it("is ok with the id and the name, and asks MV once while it is fresh", async () => {
     const { w, read } = make();
-    expect(await read.get()).toEqual({
+    expect(await read.get()).toMatchObject({
       scanAccount: { id: "1", name: "ada" },
       scanAccountState: "ok",
     });
@@ -45,23 +45,23 @@ describe("the account behind the cookie", () => {
   it("is no-access without the host access, and asks nothing", async () => {
     const { w, read } = make();
     w.access = false;
-    expect(await read.get()).toEqual({ scanAccount: null, scanAccountState: "no-access" });
+    expect(await read.get()).toMatchObject({ scanAccount: null, scanAccountState: "no-access" });
     expect(w.calls).toBe(0);
   });
 
   it("is signed-out without a cookie, and when MV says 401", async () => {
     const { w, read } = make();
     w.token = null;
-    expect(await read.get()).toEqual({ scanAccount: null, scanAccountState: "signed-out" });
+    expect(await read.get()).toMatchObject({ scanAccount: null, scanAccountState: "signed-out" });
     w.token = "t-old";
     w.who = () => Promise.reject(authErr());
-    expect(await read.get()).toEqual({ scanAccount: null, scanAccountState: "signed-out" });
+    expect(await read.get()).toMatchObject({ scanAccount: null, scanAccountState: "signed-out" });
   });
 
   it("is unknown on a network error or an odd answer, and tries again after 5 s", async () => {
     const { w, read } = make();
     w.who = () => Promise.reject(new Error("offline"));
-    expect(await read.get()).toEqual({ scanAccount: null, scanAccountState: "unknown" });
+    expect(await read.get()).toMatchObject({ scanAccount: null, scanAccountState: "unknown" });
     await read.get();
     expect(w.calls).toBe(1);
     w.t += 5_001;
@@ -77,7 +77,7 @@ describe("the account behind the cookie", () => {
     expect((await read.get()).scanAccount?.name).toBe("ada");
     // Within the fresh time: the new token is seen at once.
     w.token = "t-bob";
-    expect(await read.get()).toEqual({
+    expect(await read.get()).toMatchObject({
       scanAccount: { id: "2", name: "bob" },
       scanAccountState: "ok",
     });
@@ -122,5 +122,58 @@ describe("the account behind the cookie", () => {
     const bad = make();
     bad.w.who = () => Promise.resolve({ id: "x y", username: "n" });
     expect((await bad.read.get()).scanAccountState).toBe("unknown");
+  });
+});
+
+describe("refresh and the age of an answer", () => {
+  it("joins a refresh that is on its way: two refreshes make one MV call", async () => {
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const read = scanAccountReader({
+      access: () => Promise.resolve(true),
+      token: () => Promise.resolve("t"),
+      whoami: async () => {
+        calls++;
+        await gate;
+        return { id: "1", username: "ada" };
+      },
+      now: () => 1000,
+    });
+    const a = read.refresh();
+    const b = read.refresh();
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    const [x, y] = await Promise.all([a, b]);
+    expect(calls).toBe(1);
+    expect(x).toBe(y);
+    // Once it ended, the next refresh asks again.
+    await read.refresh();
+    expect(calls).toBe(2);
+  });
+
+  it("stamps each answer with a time that only grows, also when the clock stands still", async () => {
+    let now = 5000;
+    const read = scanAccountReader({
+      access: () => Promise.resolve(true),
+      token: () => Promise.resolve("t"),
+      whoami: () => Promise.resolve({ id: "1", username: "ada" }),
+      now: () => now,
+    });
+    expect(read.peek().scanAccountAt).toBe(0);
+    const a = await read.refresh();
+    const b = await read.refresh();
+    expect(a.scanAccountAt).toBe(5000);
+    expect(b.scanAccountAt).toBeGreaterThan(a.scanAccountAt);
+    // A clock that goes back does not make an answer older.
+    now = 100;
+    const c = await read.refresh();
+    expect(c.scanAccountAt).toBeGreaterThan(b.scanAccountAt);
+    // A cached answer keeps its time: it is not newer than it was.
+    now = 100_000;
+    const d1 = await read.get();
+    const d2 = await read.get();
+    expect(d2.scanAccountAt).toBe(d1.scanAccountAt);
+    expect(read.peek().scanAccountAt).toBe(d2.scanAccountAt);
   });
 });
