@@ -51,6 +51,7 @@ Download the extension from the [Chrome Web Store](https://chromewebstore.google
 - `src/store.ts`: The storage layout in `chrome.storage.local`, and the move from Amasser 1.
 - `src/sites/`: The API clients of Master Vault, DoK, TCO and keyforge.cards.
 - `src/content-*.ts`: Scripts that run within each page. They send the sign-in tokens of DoK and TCO, start syncs on Master Vault, and connect the settings page to the extension.
+- `src/import/`: The import of an Archivist CSV (parser by Amasser, format by [jtrussell](https://jtrussell.me/the-archivist/)) and its stored queue.
 - `test/`: Tests with an in-memory storage and a fake fetch.
 
 ## Development

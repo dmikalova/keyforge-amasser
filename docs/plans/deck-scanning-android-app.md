@@ -173,6 +173,39 @@ kf.c routes (keyforge-decks, all for the signed-in user only):
 - `POST /api/amasser/copies` → create or update copies with history.
 - `GET /api/amasser/copies?unlinked=1` → clones without a deck.
 
+### The Archivist import (T-45)
+
+The Archivist ([the-archivist](https://jtrussell.me/the-archivist/), by
+jtrussell) exports a CSV of its scans. Amasser reads it with its own parser
+(`src/import/archivist.ts`); it copies none of the Archivist code (its
+repository has no licence file). Thanks to jtrussell for the format.
+
+- Columns: `scanned_at,label,position,deck_name,deck_id,deck_code,deck_uuid,mv_id,set_id,is_clone,name_source`.
+  UTF-8, CRLF or LF, RFC 4180 quotes, a header, one row per scan, oldest first.
+  The last row of a deck wins. Limits: 5 MB, 50 000 rows, 200 characters a cell.
+  A bad file gives an error with the line number.
+- The Location text is the label and the position joined as given, with a
+  separator that the page picks (`none`, `space` (default), `dash`): "C1 24".
+  There is no slot arithmetic and no mapping of numbers.
+- A deck is known by `mv_id`, else `deck_uuid`. A row with only a code is
+  resolved with the public codes route, one call each 5 s through the pace of
+  the scan queue, with the 429 backoff. The code is dropped from the storage
+  when the deck is found, and never logged or returned.
+- A clone is written to the clone field of its original when the row has the
+  original's ID; else it is skipped and listed.
+- Only decks that kf.c already knows get the text (`PUT /api/amasser/locations`,
+  result `unknown` means skip). Nothing is registered. A server without the
+  route (404) leaves the texts staged on the device: state `needs-newer`.
+- Bridge (capability `import-archivist`): `IMPORT_ARCHIVIST_PARSE` and
+  `IMPORT_ARCHIVIST_START` take `{text, separator?}`. PARSE answers
+  `{ok, preview:{rows, decks, clones, byCode, unusable, first:[{label, position,
+  deckName, location}] x5}}` or `{ok:false, error:{line, message}}`. START
+  answers the same error or `{ok:true, status}`. `IMPORT_ARCHIVIST_STATUS` and
+  `IMPORT_ARCHIVIST_CANCEL` answer the status: `{state: none|running|done|
+  cancelled|needs-newer|error, total, applied, pending, skipped, skippedList:
+  [{name, location, reason}], message}`. The job is stored after each step and
+  goes on after a worker restart.
+
 ### Success criteria
 
 - A desktop scan of 20 new decks registers them, marks them as mine and
