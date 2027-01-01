@@ -1,5 +1,7 @@
 # KeyForge Amasser Browser Extension
 
+Part of [keyforge.cards](https://github.com/dmikalova/keyforge.cards).
+
 An unofficial browser extension for [Chrome](https://chromewebstore.google.com/detail/nmlpikoganplgciecgaboddhndemaohl) and [Firefox](https://addons.mozilla.org/en-US/firefox/addon/keyforge-amasser/) that collects KeyForge decks from your [Master Vault](https://www.keyforgegame.com/) account and syncs them to your [Decks of KeyForge](https://decksofkeyforge.com/) or [The Crucible Online](https://thecrucible.online/) accounts, and to your [keyforge.cards](https://decks.keyforge.cards/) account.
 
 <!-- markdownlint-disable-next-line MD033 -->
