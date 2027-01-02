@@ -168,6 +168,29 @@ describe("the casual record", () => {
     expect(await status(r)).toMatchObject({ pushed: 1, same: 1, mode: "kfc" });
   });
 
+  it("never writes a number from the server that MV cannot hold", async () => {
+    const { r } = await setup({
+      ids: ["a", "b", "c", "d"],
+      casual: { a: rec(1, 1), b: rec(1, 1), c: rec(1, 1), d: rec(1, 1) },
+      mode: "kfc",
+    });
+    r.net.on("PUT", scores, () => ({
+      json: {
+        mode: "kfc",
+        results: [
+          { deckId: "a", result: "push", wins: -1, losses: 2 },
+          { deckId: "b", result: "push", wins: 2.5, losses: 2 },
+          { deckId: "c", result: "push", wins: 1e9, losses: 2 },
+          { deckId: "d", result: "push", wins: 3, losses: "4" },
+        ],
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
+    await run(r);
+    expect(writes(r)).toHaveLength(0);
+    expect(await status(r)).toMatchObject({ invalid: 4, pushed: 0 });
+  });
+
   it("counts a kept conflict and writes nothing", async () => {
     const { r } = await setup({ ids: ["a"], casual: { a: rec(1, 1) } });
     r.net.on("PUT", scores, () => ({

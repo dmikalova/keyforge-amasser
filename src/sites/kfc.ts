@@ -1,5 +1,6 @@
 import { AuthError, arr, call, type Fetch, HttpError, obj, sleep, str } from "../http.ts";
 import { normalize } from "../settings.ts";
+import { count } from "./mv.ts";
 import type { Taken } from "../scan/layout.ts";
 import type { Copy } from "../scan/queue.ts";
 import type { Settings } from "../types.ts";
@@ -334,9 +335,14 @@ export class Kfc {
         deckId: item.deckId,
         result: results.includes(res) ? (res as SyncResult) : "invalid",
       };
-      if (typeof x["wins"] === "number" && typeof x["losses"] === "number") {
-        a.wins = x["wins"];
-        a.losses = x["losses"];
+      const w = count(x["wins"]);
+      const l = count(x["losses"]);
+      if (w !== null && l !== null) {
+        a.wins = w;
+        a.losses = l;
+      } else if (x["wins"] !== undefined || x["losses"] !== undefined) {
+        // A number that MV could not hold (negative, fractional, too big): never pass it on.
+        a.result = "invalid";
       }
       return a;
     });

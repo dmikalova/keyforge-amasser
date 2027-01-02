@@ -83,7 +83,8 @@ export interface Casual {
 
 export const maxRecord = 1_000_000;
 
-const count = (v: unknown): number | null =>
+/** Count is a record number that MV can hold: a whole number 0..maxRecord, or null. */
+export const count = (v: unknown): number | null =>
   typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= maxRecord ? v : null;
 
 /** Mv calls the Master Vault API with the token of an account. */
