@@ -541,14 +541,13 @@ describe("the record walk at the end of the list", () => {
   });
 
   it("keeps the cursor on a page that fails, and passes it after three runs", async () => {
-    const { r, ids } = await list(300);
+    const { r } = await list(300);
     await run(r);
     r.net.handlers.unshift((c) =>
       c.method === "GET" && /\/users\/v2\/u1\/decks\/\?page=5&/.test(c.url)
         ? { status: 500 }
         : undefined,
     );
-    void ids;
     await r.store.setMeta("record.cursor.u1", 5);
     await run(r);
     expect(await r.store.meta<number>("record.cursor.u1")).toBe(5);
