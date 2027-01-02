@@ -818,30 +818,32 @@ export class ScanQueue {
     // under the lock.
     if (opts.fileAway && copy !== undefined && copy.slot === null && e.placed !== false) {
       e.opts = opts;
+      // Like a new scan: stored as not placed, so that the loop leaves it alone and a restart
+      // places it again, and marked as placing, so that placeWaiting does not place it too.
+      e.placed = false;
       this.placing.add(e);
       try {
         await this.exclusive(async () => {
           const c = this.copies.get(e.copyId);
-          if (
-            !this.entries.includes(e) ||
-            e.placed === false ||
-            c === undefined ||
-            c.slot !== null
-          ) {
+          if (!this.entries.includes(e) || c === undefined || c.slot !== null) {
             return;
           }
           await this.place(e, hash);
         });
         this.prune();
-        await this.save();
+      } catch {
+        // The scan is in the queue and saved: it is no failed scan. Say that it is not filed yet.
+        e.item.message = "Could not file this scan yet: scan it again to retry";
       } finally {
         this.placing.delete(e);
+        delete e.placed;
       }
+      await this.save().catch(() => undefined);
     }
-    if (retry) {
-      this.kick();
-      this.kickWait();
-    }
+    // The loop and the wait always start: the scan may have been queued again by this call.
+    this.paused = false;
+    this.kick();
+    this.kickWait();
     return { ...e.item };
   }
 
@@ -895,6 +897,11 @@ export class ScanQueue {
       return this.restart(e, copy, hash);
     }
     if (slot === null) {
+      return;
+    }
+    // The MV loop may have joined this copy to another one while the pick waited: the slot
+    // must not go to a copy that kf.c is told to delete.
+    if (this.copies.get(copy.copyId) !== copy) {
       return;
     }
     copy.slot = slot;

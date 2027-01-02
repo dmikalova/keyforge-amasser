@@ -3167,3 +3167,63 @@ describe("a repeat scan of an item without a slot", () => {
     expect(q.queue()[0]?.slot).toBe(slot);
   });
 });
+
+describe("a repeat scan that files an item (review)", () => {
+  const id = "8e1f2a3b-0000-4000-8000-123456789abc";
+  const url = `https://www.keyforgegame.com/deck-details/${id}`;
+
+  it("does not write its slot onto a copy that the loop joined to another one", async () => {
+    const w = world(() => ({ kind: "owned", deckId: id, name: "N" }));
+    const q = w.make();
+    await q.scan(url, add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe("B100");
+    // MV answers late: the loop works on the code while the third scan picks a slot.
+    let answer = () => {};
+    const late = new Promise<void>((r) => (answer = r));
+    const register = w.mv.register.bind(w.mv);
+    w.mv.register = async (t, c) => {
+      await late;
+      return register(t, c);
+    };
+    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await new Promise((r) => setTimeout(r, 20));
+    let release = () => {};
+    w.settingsHold.skip = 0;
+    w.settingsHold.p = new Promise<void>((r) => (release = r));
+    const third = q.scan(codeN(1), add);
+    await new Promise((r) => setTimeout(r, 20));
+    answer();
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await third;
+    await q.idle();
+    const slotted = q.allCopies().filter((c) => c.slot !== null);
+    expect(slotted).toHaveLength(1);
+    expect(slotted[0]).toMatchObject({ slot: "B100", deckId: id });
+    // kf.c has one copy with a location, not two.
+    expect([...w.saved.values()].filter((c) => c.slot !== null)).toHaveLength(1);
+    expect(q.queue().map((i) => i.slot)).toEqual(["B100", "B100"].slice(0, q.queue().length));
+  });
+
+  it("does not reject when the placing fails, and the loop still works on the item", async () => {
+    const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+    w.tokenOk.on = false;
+    const q = w.make();
+    const first = await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.idle();
+    expect(q.queue()[0]?.status).toBe("queued");
+    w.tokenOk.on = true;
+    w.settingsFail.n = 1;
+    const again = await q.scan(codeN(1), add);
+    expect(again.id).toBe(first.id);
+    await q.idle();
+    expect(q.queue()).toHaveLength(1);
+    expect(q.queue()[0]).toMatchObject({ status: "owned" });
+    expect(q.queue()[0]?.message).toContain("Could not file");
+    // A new scan files it.
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe("B100");
+  });
+});
