@@ -202,6 +202,7 @@ const importQueue = new ImportQueue({
   locate: async (items) => kfc.locate(await kfcToken(), items),
   saveCopy: async (c) => kfc.saveCopy(await kfcToken(), c),
   copies: async () => kfc.copies(await kfcToken()),
+  mine: async (ids) => kfc.mine(await kfcToken(), ids),
   now: Date.now,
   sleep: keepAlive,
 });

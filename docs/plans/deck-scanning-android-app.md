@@ -583,3 +583,13 @@ Acceptance:
   guard.
 - The phone tests (WebView MV sign-in, screen-off JS) need the user's phone.
 - Slot collisions between two devices; the user refiles.
+
+### Decks of other users are marked as mine (2027-01-02)
+
+kf.c keeps a Location only for the decks in the collection of the person. A deck that
+MV says another user owns (`claimed`), and a deck of a URL, is marked as mine
+(`POST /api/amasser/mine`, once for each deck and login) like an owned one, and goes
+through the same stages (registered, labelled, waiting for Decks, done). The status
+stays `claimed` and the message "Claimed by another user". The Archivist import marks
+a deck that kf.c answers `unknown` for, and asks again after 1, 2 and 3 minutes before
+it lists the deck as skipped.

@@ -184,6 +184,8 @@ interface Entry {
   waited?: boolean;
   /** The public route was asked for the name of this scan already: once is enough. */
   named?: boolean;
+  /** Another user owns the deck on MV: it is marked as mine on kf.c, and ends as "claimed". */
+  claimed?: boolean;
 }
 
 /** The polls for a deck that Decks loads: 10 s, doubled up to 5 min, at most 12 polls (about 35 min). */
@@ -271,6 +273,8 @@ export class ScanQueue {
   private readonly placing = new Set<Entry>();
   /** The last layout text and its boxes, so that a push does not parse it again. */
   private parsed: { text: string; boxes: Box[] | null } | null = null;
+  /** The decks that kf.c was told are mine in this login (memory only). */
+  private readonly minedIds = new Set<string>();
   private state: State = idle();
   private loop: Promise<void> | null = null;
   private readonly listeners = new Set<(s: QueueStatus) => void>();
@@ -420,6 +424,7 @@ export class ScanQueue {
   async reset(): Promise<void> {
     this.entries = [];
     this.gen++;
+    this.minedIds.clear();
     this.copies = new Map();
     this.takenRead = Promise.resolve(null);
     this.takenStale = true;
@@ -439,6 +444,7 @@ export class ScanQueue {
   async forgetCopies(): Promise<void> {
     await this.load();
     this.gen++;
+    this.minedIds.clear();
     this.copies = new Map();
     this.takenRead = Promise.resolve(null);
     this.takenStale = true;
@@ -600,9 +606,9 @@ export class ScanQueue {
       }
       if (result === "ok" || result === "unsupported") {
         delete e.wait;
-        e.item.status = "owned";
+        e.item.status = e.claimed === true ? "claimed" : "owned";
         e.item.stage = "done";
-        e.item.message = "";
+        e.item.message = e.claimed === true ? "Claimed by another user" : "";
       } else if (result === "invalid") {
         delete e.wait;
         e.item.status = "error";
@@ -1146,7 +1152,8 @@ export class ScanQueue {
           // The next pick must count the new text as taken.
           this.takenStale = true;
           const deckId = copy.deckId ?? e.item.deckId;
-          const loaded = e.item.status === "owned" || e.item.status === "filed";
+          const loaded =
+            e.item.status === "owned" || e.item.status === "filed" || e.claimed === true;
           if (deckId !== null && !copy.clone && loaded && this.d.kfc.locate !== undefined) {
             let result: "ok" | "unknown" | "invalid" | "unsupported" | "error" = "error";
             try {
@@ -1537,7 +1544,7 @@ export class ScanQueue {
           // Another user owns the deck, and it still gets its location: the public route tells
           // the deck, and the copy with the slot goes to kf.c like any other.
           const pub = await this.publicDeck(h, code);
-          await this.finish(e, "claimed", pub.id, "Claimed by another user", pub.name);
+          await this.finish(e, "claimed", pub.id, "Claimed by another user", pub.name, true);
         } else if (r.kind === "invalid") {
           this.fast();
           await this.finish(e, "invalid", null, "Master Vault does not know this code");
@@ -1692,13 +1699,24 @@ export class ScanQueue {
     name: string | null = null,
     fresh = false,
   ): Promise<void> {
-    if (status === "owned" && deckId !== null) {
+    // A deck that another user owns on MV is marked as mine on kf.c too: kf.c keeps the Location
+    // of the decks in the collection only.
+    const mine =
+      status !== "error" && status !== "invalid" && status !== "clone" && deckId !== null;
+    if (status === "claimed") {
+      e.claimed = true;
+    }
+    if (mine) {
       // Registered at MV: the page sees the stage while kf.c takes the deck.
       if (fresh) {
         e.item.stage = "registered";
         await this.save();
       }
-      await this.d.kfc.mine([deckId]);
+      // Once for each deck and login: a repeat scan or a second copy does not ask again.
+      if (!this.minedIds.has(deckId)) {
+        await this.d.kfc.mine([deckId]);
+        this.minedIds.add(deckId);
+      }
     }
     let copy = this.copies.get(e.copyId);
     if (copy !== undefined) {
@@ -1715,14 +1733,17 @@ export class ScanQueue {
       }
     }
     e.item.status = status;
-    e.item.stage = status === "owned" ? "done" : null;
+    e.item.stage = mine ? "done" : null;
     // A deck that is new to kf.c is done when Decks has loaded it and has its Location text.
     const label = this.copies.get(e.copyId)?.slot ?? null;
-    if (fresh && status === "owned" && deckId !== null && label !== null && e.opts.fileAway) {
+    if (fresh && mine && label !== null && e.opts.fileAway) {
       e.item.status = "waiting";
       e.item.stage = "labelled";
       e.wait = { tries: 0, at: Math.max(this.d.now(), this.nextPoll) };
-      message = "Waiting for Decks to load this deck";
+      message =
+        status === "claimed"
+          ? "Claimed by another user. Waiting for Decks to load this deck"
+          : "Waiting for Decks to load this deck";
     }
     // A clone has no deck from its own scan: keep the deck that its copy already has.
     e.item.deckId = deckId ?? this.copies.get(e.copyId)?.deckId ?? e.item.deckId;

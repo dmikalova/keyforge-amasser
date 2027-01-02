@@ -67,6 +67,9 @@ const world = () => {
     copyCalls: [] as Copy[],
     /** The copies that kf.c holds before the job (a deck: copy, an older scan). */
     held: [] as Copy[],
+    /** The decks that mine makes known (the ones that Decks can load). */
+    loads: new Set<string>(),
+    mined: [] as string[],
     copiesReads: 0,
     copiesFail: false,
     copyAt: [] as number[],
@@ -94,6 +97,16 @@ const world = () => {
         }
         const id = w.codes.get(code);
         return id === undefined ? null : { id, name: null };
+      },
+      mine: (ids) => {
+        w.mined.push(...ids);
+        // Decks loads a marked deck after a while: the server then knows it.
+        for (const id of ids) {
+          if (w.loads.has(id)) {
+            w.known.add(id);
+          }
+        }
+        return Promise.resolve();
       },
       copies: () => {
         w.copiesReads++;
@@ -1166,6 +1179,43 @@ describe("the Archivist import", () => {
       expect(w.copyCalls).toEqual([]);
       expect(q.status()).toMatchObject({ state: "done", applied: 1 });
       expect(q.status().message).toContain("not saved");
+    });
+
+    it("marks a deck that kf.c does not know as mine, and writes its text when it is loaded", async () => {
+      const { make, w } = world();
+      w.loads.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA, label: "C1", pos: "2" })), "space");
+      await q.idle();
+      expect(w.mined).toEqual([uid(1)]);
+      expect(w.writes).toHaveLength(2);
+      // The second write is at least a minute after the first.
+      expect((w.at[1] ?? 0) - (w.at[0] ?? 0)).toBeGreaterThanOrEqual(60_000);
+      expect(w.texts.get(locKey(uid(1)))).toBe("C1 2");
+      expect(w.copyCalls[0]).toMatchObject({ deckId: uid(1), slot: "C1 2" });
+      expect(q.status()).toMatchObject({ state: "done", applied: 1, skipped: 0, pending: 0 });
+    });
+
+    it("gives up after three tries when the deck never loads, and lists it", async () => {
+      const { make, w } = world();
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), label: "C1", pos: "2" })), "space");
+      await q.idle();
+      expect(w.writes).toHaveLength(4);
+      expect(w.mined).toEqual([uid(1), uid(1), uid(1)]);
+      expect(q.status()).toMatchObject({ state: "done", applied: 0, skipped: 1 });
+      expect(q.status().skippedList[0]?.reason).toContain("Not in your collection");
+    });
+
+    it("ends the wait for a deck to load when the import is cancelled", async () => {
+      const { make, w } = world();
+      w.known.add(uid(3));
+      w.sleepHold = true;
+      const q = make();
+      await q.start(csv(line({ mv: uid(1) }), line({ mv: uid(2) }), line({ mv: uid(3) })), "space");
+      await new Promise((r) => setTimeout(r, 10));
+      await q.cancel();
+      expect(q.status()).toMatchObject({ state: "cancelled", pending: 0 });
     });
 
     it("a cancel while the copies wait leaves no code and no pending deck", async () => {
