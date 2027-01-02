@@ -739,16 +739,7 @@ describe("a slot that a person wrote", () => {
   const at = (t: string) => splitSlot(b, t);
 
   it("reads spaces, dashes, underscores, dots and case like the exact slot", () => {
-    for (const t of [
-      "C124",
-      "C1 24",
-      "c1-24",
-      "C1_24",
-      "c1.24",
-      "  C1  24 ",
-      "C-1-2-4",
-      "c 1 _ 24",
-    ]) {
+    for (const t of ["C124", "C1 24", "c1-24", "C1_24", "c1.24", "  C1  24 ", "c 1 _ 24"]) {
       expect(at(t)).toEqual({ box: "C1", pos: 24 });
       expect(canonicalSlot(b, t)).toBe("C124");
     }
@@ -830,5 +821,97 @@ describe("a slot that a person wrote", () => {
     expect(taken.get("D6")).toEqual([[0, 0]]);
     const p = nextSlot(b, filled(["C124"], "C124"), "append");
     expect(slot(p)).toBe("C125");
+  });
+});
+
+describe("a slot that a person wrote: separators only between the parts", () => {
+  const nums = boxesOf({
+    v: 2,
+    groups: [{ primary: { kind: "numbers", from: 1, to: 20 }, capacity: 100 }],
+  });
+  const letters = boxesOf({
+    v: 2,
+    groups: [
+      {
+        primary: { kind: "letters", from: "A", to: "A" },
+        secondary: { from: 1, to: 12 },
+        capacity: 100,
+      },
+    ],
+  });
+
+  it("does not join digits across a space: A10 5 is no slot of A1", () => {
+    expect(splitSlot(letters, "A10 5")).toBeNull();
+    expect(splitSlot(letters, "A1 05")).toEqual({ box: "A1", pos: 5 });
+    expect(splitSlot(letters, "A10 05")).toEqual({ box: "A10", pos: 5 });
+    expect(splitSlot(letters, "A1 0 5")).toBeNull();
+    expect(splitSlot(letters, "A 1 05")).toEqual({ box: "A1", pos: 5 });
+    expect(canonicalSlot(letters, "a-1-05")).toBe("A105");
+    expect(takenFromSlots(letters, ["A10 5"]).size).toBe(0);
+  });
+
+  it("reads number boxes with a gap at the joint only", () => {
+    expect(splitSlot(nums, "12-05")).toEqual({ box: "12", pos: 5 });
+    expect(splitSlot(nums, "1.50")).toEqual({ box: "1", pos: 50 });
+    expect(splitSlot(nums, "1 2 05")).toBeNull();
+    expect(splitSlot(nums, "1.2.05")).toBeNull();
+    expect(splitSlot(nums, "1 5 0")).toBeNull();
+  });
+
+  it("keeps the new box (E7) rule: a gap at the joint, digits together", () => {
+    const e = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "E", to: "E" },
+          secondary: { from: 1, to: 6 },
+          capacity: 100,
+        },
+      ],
+    });
+    expect(splitSlot(e, "e 7 03")).toEqual({ box: "E7", pos: 3 });
+    expect(splitSlot(e, "E7-03")).toEqual({ box: "E7", pos: 3 });
+    expect(splitSlot(e, "E7 0 3")).toBeNull();
+    expect(splitSlot(e, "E70 3")).toBeNull();
+  });
+
+  it("is not much slower than the exact read on 1000 boxes and 20 000 texts", () => {
+    const groups = [
+      {
+        primary: { kind: "letters" as const, from: "A", to: "Y" },
+        secondary: { from: 1, to: 40 },
+        sep: "-",
+        capacity: 100,
+      },
+    ];
+    const big = boxesOf({ v: 2, groups });
+    expect(big).toHaveLength(1000);
+    const texts = Array.from(
+      { length: 20_000 },
+      (_, i) =>
+        `${String.fromCharCode(65 + (i % 25))}-${1 + (i % 40)}${String(i % 100).padStart(2, "0")}`,
+    );
+    const t0 = performance.now();
+    let hits = 0;
+    for (const t of texts) {
+      if (splitSlot(big, t) !== null) {
+        hits++;
+      }
+    }
+    const exact = performance.now() - t0;
+    const loose = texts.map((t) => t.toLowerCase().replace("-", " "));
+    const t1 = performance.now();
+    let hits2 = 0;
+    for (const t of loose) {
+      if (splitSlot(big, t) !== null) {
+        hits2++;
+      }
+    }
+    const tolerant = performance.now() - t1;
+    expect(hits).toBe(20_000);
+    expect(hits2).toBe(20_000);
+    // Each text looks at the few boxes with its head, not at all 1000.
+    expect(exact).toBeLessThan(1000);
+    expect(tolerant).toBeLessThan(1500);
   });
 });

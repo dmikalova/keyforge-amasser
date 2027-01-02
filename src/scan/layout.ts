@@ -185,30 +185,46 @@ const posOf = (b: Box, slot: string): number | null => {
 };
 
 /**
- * Squash writes a slot of a person in one form: capitals, without spaces,
- * dashes, underscores and dots ("c1-24" and "C1 24" are "C124"). No digit
- * changes, so there is no arithmetic: "C1 5" stays "C15".
+ * Squash is the key of a text that a person wrote: capitals, without spaces, dashes, underscores
+ * and dots. It only finds the boxes that can match (the head); the match itself is the regex of
+ * the box, which lets a separator stand only between the parts of a slot.
  */
 const squash = (s: string): string => s.toUpperCase().replace(/[\s\-_.]/gu, "");
 
 /** The longest text that splitSlot reads loosely (a location is up to 32 characters). */
 const maxLoose = 64;
 
-/** LoosePos is posOf for a squashed slot: the box's head and tail are squashed too. */
-const loosePos = (b: Box, squashed: string): number | null => {
-  const head = squash(b.head);
-  const tail = squash(b.tail);
-  const w = width(b);
-  if (
-    squashed.length !== head.length + w + tail.length ||
-    !squashed.startsWith(head) ||
-    !squashed.endsWith(tail)
-  ) {
-    return null;
-  }
-  const d = squashed.slice(head.length, head.length + w);
-  return /^\d+$/.test(d) && Number(d) < b.capacity ? Number(d) : null;
+/** Between two parts of a slot a person may write spaces, dots, dashes and underscores. */
+const gap = "[\\s._-]*";
+
+/** LitRe matches a part of a slot: its punctuation is a gap, its letters and digits stay together. */
+const litRe = (lit: string): string =>
+  lit
+    .toUpperCase()
+    .split(/[._-]+/u)
+    .filter((t) => t !== "")
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\-]/gu, "\\$&"))
+    .join(gap);
+
+/** LooseRe is the regex of a slot of a box on the upper-case text: group 1 is the position. */
+const looseRe = (parts: string[], w: number, suffix: string): RegExp => {
+  const lead = parts
+    .filter((p) => p !== "")
+    .map(litRe)
+    .filter((p) => p !== "");
+  const tail = litRe(suffix);
+  return new RegExp(
+    `^${lead.map((p) => p + gap).join("")}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
+    "u",
+  );
 };
+
+const boxRe = (b: Box): RegExp =>
+  looseRe(
+    [b.prefix, b.primary, b.sep, b.secondary === null ? "" : pad(b.secondary, b.secondaryPad)],
+    width(b),
+    b.suffix,
+  );
 
 const headOf = (b: {
   prefix: string;
@@ -818,13 +834,10 @@ class Order {
     return i === null ? null : { i, capacity: this.base.baseCapacity };
   }
 
-  /**
-   * Locate returns the index of the box and the position of a slot, or null.
-   * With `loose` the slot is already squashed and the boxes are read squashed.
-   */
-  locate(slot: string, loose = false): { i: number; pos: number } | null {
+  /** Locate returns the index of the box and the position of a slot, or null. */
+  locate(slot: string): { i: number; pos: number } | null {
     for (let i = 0; i < this.auto.length; i++) {
-      const pos = loose ? loosePos(this.auto[i] as Box, slot) : posOf(this.auto[i] as Box, slot);
+      const pos = posOf(this.auto[i] as Box, slot);
       if (pos !== null) {
         return { i, pos };
       }
@@ -834,9 +847,27 @@ class Order {
     }
     const b = this.base;
     const w = width({ ...b, capacity: b.baseCapacity });
-    const lead = loose ? squash(this.lead) : this.lead;
-    const tail = loose ? squash(b.suffix) : b.suffix;
-    const m = new RegExp(`^${esc(lead)}(\\d+)(\\d{${w}})${esc(tail)}$`).exec(slot);
+    const m = new RegExp(`^${esc(this.lead)}(\\d+)(\\d{${w}})${esc(b.suffix)}$`).exec(slot);
+    if (m === null || Number(m[2]) >= b.baseCapacity) {
+      return null;
+    }
+    const i = this.indexOfNew(Number(m[1]));
+    return i === null ? null : { i, pos: Number(m[2]) };
+  }
+
+  /** LocateLoose is locate for a new box, on the upper-case text of a person (gaps at the joints). */
+  locateLoose(text: string): { i: number; pos: number } | null {
+    if (this.top === null) {
+      return null;
+    }
+    const b = this.base;
+    const w = width({ ...b, capacity: b.baseCapacity });
+    const lead = litRe(this.lead);
+    const tail = litRe(b.suffix);
+    const m = new RegExp(
+      `^${lead === "" ? "" : lead + gap}(\\d+)${gap}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
+      "u",
+    ).exec(text);
     if (m === null || Number(m[2]) >= b.baseCapacity) {
       return null;
     }
@@ -941,32 +972,87 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
  * spaces, dashes, underscores and dots; it must give exactly one box and
  * position, or it is ignored.
  */
+interface Matcher {
+  /** The boxes by the length of their head, then by the head: the exact candidates. */
+  exact: Map<number, Map<string, number[]>>;
+  /** The same for the squashed head: the candidates of a text that a person wrote. */
+  loose: Map<number, Map<string, number[]>>;
+  res: (RegExp | undefined)[];
+  order: Order | null;
+}
+
+const index = (
+  boxes: readonly Box[],
+  key: (b: Box) => string,
+): Map<number, Map<string, number[]>> => {
+  const out = new Map<number, Map<string, number[]>>();
+  boxes.forEach((b, i) => {
+    const k = key(b);
+    const m = out.get(k.length) ?? new Map<string, number[]>();
+    m.set(k, [...(m.get(k) ?? []), i]);
+    out.set(k.length, m);
+  });
+  return out;
+};
+
+/** One matcher for each layout (by its array): the indexes and the new-box order are made once. */
+const matchers = new WeakMap<readonly Box[], Matcher>();
+
+const matcherOf = (layout: readonly Box[]): Matcher => {
+  let m = matchers.get(layout);
+  if (m === undefined) {
+    m = {
+      exact: index(layout, (b) => b.head),
+      loose: index(layout, (b) => squash(b.head)),
+      res: [],
+      order: layout.every((b) => b.reserved) ? null : new Order(layout),
+    };
+    matchers.set(layout, m);
+  }
+  return m;
+};
+
+const candidates = (idx: Map<number, Map<string, number[]>>, text: string): number[] => {
+  const out: number[] = [];
+  for (const [len, heads] of idx) {
+    out.push(...(heads.get(text.slice(0, len)) ?? []));
+  }
+  return out;
+};
+
 const resolve = (layout: readonly Box[], slot: string): { box: Box; pos: number } | null => {
-  for (const b of layout) {
-    const pos = posOf(b, slot);
-    if (pos !== null) {
-      return { box: b, pos };
+  const m = matcherOf(layout);
+  let first = -1;
+  let firstPos = 0;
+  for (const i of candidates(m.exact, slot)) {
+    const pos = posOf(layout[i] as Box, slot);
+    if (pos !== null && (first < 0 || i < first)) {
+      first = i;
+      firstPos = pos;
     }
   }
-  const order = layout.every((b) => b.reserved) ? null : new Order(layout);
-  const exact = order?.locate(slot) ?? null;
-  const exactBox = exact === null ? null : (order?.at(exact.i) ?? null);
+  if (first >= 0) {
+    return { box: layout[first] as Box, pos: firstPos };
+  }
+  const exact = m.order?.locate(slot) ?? null;
+  const exactBox = exact === null ? null : (m.order?.at(exact.i) ?? null);
   if (exact !== null && exactBox !== null) {
     return { box: exactBox, pos: exact.pos };
   }
   if (slot.length > maxLoose) {
     return null;
   }
-  const s = squash(slot);
+  const up = slot.trim().toUpperCase();
   const found = new Map<string, { box: Box; pos: number }>();
-  for (const b of layout) {
-    const pos = loosePos(b, s);
-    if (pos !== null) {
-      found.set(`${b.id}#${pos}`, { box: b, pos });
+  for (const i of candidates(m.loose, squash(slot))) {
+    const b = layout[i] as Box;
+    const hit = (m.res[i] ??= boxRe(b)).exec(up);
+    if (hit !== null && Number(hit[1]) < b.capacity) {
+      found.set(`${b.id}#${Number(hit[1])}`, { box: b, pos: Number(hit[1]) });
     }
   }
-  const at = order?.locate(s, true) ?? null;
-  const box = at === null ? null : (order?.at(at.i) ?? null);
+  const at = m.order?.locateLoose(up) ?? null;
+  const box = at === null ? null : (m.order?.at(at.i) ?? null);
   if (at !== null && box !== null) {
     found.set(`${box.id}#${at.pos}`, { box, pos: at.pos });
   }
