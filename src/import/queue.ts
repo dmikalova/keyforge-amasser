@@ -55,6 +55,10 @@ const putGapMs = 1_000;
 /** The most requests that one import makes (a 429 and a retry count too). */
 const maxRequests = 1_000;
 
+/** kf.c does not know a deck that the person does not have: the import marks it as mine, and asks again this often. */
+const maxUnknown = 3;
+const unknownWaitMs = 60_000;
+
 /** The copy writes of one import (each a request, at least a second apart). */
 const maxCopyRequests = 1_500;
 
@@ -78,6 +82,14 @@ interface Item {
   h?: string;
   /** True once the text is written: only the copy is left. */
   w?: true;
+  /** How often kf.c said "unknown" (the deck is not in the collection yet), and the time before which it is not sent again. */
+  u?: number;
+  r?: number;
+  /**
+   * The deck ID is safe to mark as mine: it came from the lookup of the row's code, or the row has
+   * no code. A row with both an ID and a code is not marked (the file may contradict itself).
+   */
+  v?: true;
 }
 
 export type ImportState = "running" | "done" | "cancelled" | "needs-newer" | "error";
@@ -120,6 +132,8 @@ export interface ImportDeps {
   locate(items: LocationItem[]): Promise<Map<string, LocateResult>>;
   /** Keep a copy on kf.c (PUT /api/amasser/copies/{copyId}). */
   saveCopy(copy: Copy): Promise<void>;
+  /** Mark decks as the person's on kf.c (POST /api/amasser/mine); Decks then loads them. */
+  mine(ids: string[]): Promise<void>;
   /** All the copies that kf.c has of the person: read once for each job, before the first copy. */
   copies(): Promise<Copy[]>;
   now(): number;
@@ -318,6 +332,9 @@ export class ImportQueue {
       if (scan !== null && (scan.kind === "code" || scan.kind === "clone")) {
         item.h = await codeHash(scan.code);
       }
+      if (item.d !== undefined && item.h === undefined) {
+        item.v = true;
+      }
       job.items.push(item);
     }
     // The decks that have an ID go first: they need no MV call.
@@ -473,8 +490,14 @@ export class ImportQueue {
         }
         continue;
       }
-      const ready = job.items.filter((x) => x.d !== undefined);
+      const ready = job.items.filter((x) => x.d !== undefined && (x.r ?? 0) <= this.d.now());
       const open = job.items.find((x) => x.d === undefined);
+      if (ready.length === 0 && open === undefined) {
+        // Only decks that wait for kf.c to load them are left.
+        const next = Math.min(...job.items.map((x) => x.r ?? 0));
+        await this.nap(Math.max(next - this.d.now(), 1_000));
+        continue;
+      }
       // The site limits the requests of an IP: write whole batches. A batch goes when it is full,
       // when no code waits to be found, or when the last write is a minute old.
       if (
@@ -517,6 +540,7 @@ export class ImportQueue {
           this.drop(job, it, "Master Vault does not know this code");
         } else {
           it.d = ref.id.toLowerCase();
+          it.v = true;
         }
         // Not stored at each step: a restart finds the code again, and the next store has it gone.
         if (++this.unsaved >= saveEvery) {
@@ -796,6 +820,7 @@ export class ImportQueue {
         "Needs a newer Decks. The texts stay on this device, and Amasser tries again when it starts.",
       );
     }
+    const unknown = new Set<string>();
     for (const x of send) {
       const res = results.get(seenKey(x));
       if (res === "ok") {
@@ -808,7 +833,14 @@ export class ImportQueue {
           gone.add(x);
         }
       } else if (res === "unknown") {
-        out(x, "Not in your collection on keyforge.cards");
+        if (x.v === true && (x.u ?? 0) < maxUnknown) {
+          // Not in the collection of kf.c: mark it as mine, and ask again later.
+          x.u = (x.u ?? 0) + 1;
+          x.r = this.d.now() + unknownWaitMs * x.u;
+          unknown.add(x.d as string);
+        } else {
+          out(x, "Not in your collection on keyforge.cards");
+        }
       } else if (res === "invalid") {
         out(x, "keyforge.cards refused this text or deck ID");
       } else {
@@ -816,7 +848,45 @@ export class ImportQueue {
       }
     }
     job.items = job.items.filter((x) => !gone.has(x));
+    if (unknown.size > 0 && !(await this.markMine(job, [...unknown]))) {
+      return false;
+    }
     await this.save();
     return true;
+  }
+
+  // Tell kf.c that these decks are the person's (also a deck that another user owns on MV).
+  // Decks loads them; the texts are sent again later. A failure is not the end of the job, except
+  // a lost sign-in.
+  private async markMine(job: Job, ids: string[]): Promise<boolean> {
+    for (let at = 0; at < ids.length; at += 200) {
+      for (let limited = 0; this.live(job);) {
+        if (!(await this.gap(job))) {
+          return false;
+        }
+        if (++this.requests > (this.d.maxRequests ?? maxRequests)) {
+          await this.stop(job, "error", "Too many requests for one import: start it again");
+          return false;
+        }
+        this.lastPut = this.d.now();
+        try {
+          await this.d.mine(ids.slice(at, at + 200));
+          break;
+        } catch (e) {
+          if (e instanceof AuthError) {
+            return this.stop(job, "error", "Sign in to keyforge.cards again");
+          }
+          if (e instanceof HttpError && e.status === 429 && ++limited < 3) {
+            await this.nap(
+              Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
+            );
+            continue;
+          }
+          // Any other failure: the texts are asked again later anyway.
+          break;
+        }
+      }
+    }
+    return this.live(job);
   }
 }

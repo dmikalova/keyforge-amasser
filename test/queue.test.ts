@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { AuthError } from "../src/http.ts";
+import { AuthError, HttpError } from "../src/http.ts";
 import { codeHash } from "../src/scan/code.ts";
 import { parseLayout, type Taken } from "../src/scan/layout.ts";
 import {
@@ -258,7 +258,8 @@ describe("ScanQueue", () => {
       ["invalid", "B101"],
       ["error", "B102"],
     ]);
-    expect(w.mined).toEqual([]);
+    // The claimed deck is marked as mine on kf.c (its deck ID from the public route).
+    expect(w.mined).toEqual([uuidOf(codeN(0))]);
   });
 
   it("keeps a slot in Add and frees the old slot in Refile", async () => {
@@ -2773,15 +2774,74 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
         slot: "B100",
         deckId: uuidOf(codeN(1)),
         name: `Deck ${uuidOf(codeN(1))}`,
-        stage: null,
+        stage: "done",
         message: "Claimed by another user",
       });
       expect(q.status()).toMatchObject({ retryable: 0, dismissable: 1 });
       const copy = [...w.saved.values()][0];
       expect(copy).toMatchObject({ status: "claimed", slot: "B100", deckId: uuidOf(codeN(1)) });
-      // It is not claimed by this person: no mine call.
-      expect(w.mined).toEqual([]);
+      // It is marked as mine on kf.c, once.
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
       expect(JSON.stringify([...w.saved.values()])).not.toContain(codeN(1));
+    });
+
+    it("goes registered, labelled, waiting for Decks, done, and stays claimed", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      const asked: string[] = [];
+      let unknown = 2;
+      w.kfc.locate = each((_id, text) => {
+        asked.push(text);
+        return Promise.resolve(unknown-- > 0 ? "unknown" : "ok");
+      });
+      const q = w.make();
+      const stages: (string | null)[] = [];
+      const statuses: string[] = [];
+      q.onChange(() => {
+        stages.push(q.queue()[0]?.stage ?? null);
+        statuses.push(q.queue()[0]?.status ?? "");
+      });
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(stages).toContain("registered");
+      expect(stages).toContain("labelled");
+      expect(statuses).toContain("waiting");
+      expect(asked).toEqual(["B100", "B100", "B100"]);
+      expect(q.queue()[0]).toMatchObject({
+        status: "claimed",
+        stage: "done",
+        slot: "B100",
+        message: "Claimed by another user",
+      });
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+      expect(w.saved.get(q.queue()[0]?.copyId ?? "")).toMatchObject({
+        status: "claimed",
+        slot: "B100",
+      });
+    });
+
+    it("marks the deck once: a repeat scan, and a scan after a dismiss, do not ask again", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      const q = w.make();
+      const a = await q.scan(codeN(1), add);
+      await q.idle();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mined).toHaveLength(1);
+      await q.dismiss(a.id);
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mined).toHaveLength(1);
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", slot: "B100" });
+    });
+
+    it("marks no deck that is not known: a claimed code that the public route does not know", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      w.mv.deckForCode = () => Promise.resolve(null);
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mined).toEqual([]);
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", deckId: null, slot: "B100" });
     });
 
     it("is filed also when the public route fails, and the next scan goes on", async () => {
@@ -2800,13 +2860,95 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
       expect([...w.saved.values()].find((c) => c.status === "claimed")?.slot).toBe("B100");
     });
 
-    it("takes the deck from kf.c by the hash when it knows it", async () => {
+    it("takes the deck of a claimed code from MV, not from a stale hash on kf.c", async () => {
       const w = world(() => ({ kind: "claimed" }));
-      w.known.set(await codeHash(codeN(1)), "uuid-from-kfc");
+      w.known.set(await codeHash(codeN(1)), "uuid-stale");
       const q = w.make();
       await q.scan(codeN(1), add);
       await q.idle();
-      expect(q.queue()[0]).toMatchObject({ status: "claimed", deckId: "uuid-from-kfc" });
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", deckId: uuidOf(codeN(1)) });
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+    });
+
+    it("does not mark a deck when MV does not answer, and files it with what is known", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      w.known.set(await codeHash(codeN(1)), "uuid-stale");
+      w.mv.deckForCode = () => Promise.reject(new Error("net"));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mined).toEqual([]);
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", slot: "B100", deckId: "uuid-stale" });
+    });
+
+    it("files a claimed deck when kf.c fails on mine, and the waiting loop marks it later", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      let fails = 2;
+      w.kfc.mine = (ids) => {
+        if (fails-- > 0) {
+          return Promise.reject(new HttpError(503, "https://decks.keyforge.cards/x", null));
+        }
+        w.mined.push(...ids);
+        return Promise.resolve();
+      };
+      w.kfc.locate = each(() => Promise.resolve("ok"));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      // MV was asked once to register; the queue was not paused; the deck was filed.
+      expect(w.mvCalls.filter((c) => c.kind === "register")).toHaveLength(1);
+      expect(q.status().banner).toBe("");
+      expect(q.queue()[0]).toMatchObject({
+        status: "claimed",
+        stage: "done",
+        slot: "B100",
+        message: "Claimed by another user",
+      });
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+      expect(JSON.stringify(w.kv.data["scan.queue"])).not.toContain(codeN(1));
+      expect([...w.saved.values()][0]).toMatchObject({ status: "claimed", slot: "B100" });
+    });
+
+    it("waits for the Retry-After of kf.c when mine is limited", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      let limited = true;
+      w.kfc.mine = (ids) => {
+        if (limited) {
+          limited = false;
+          const e = new HttpError(429, "https://decks.keyforge.cards/x", null);
+          e.retryAfterMs = 90_000;
+          return Promise.reject(e);
+        }
+        w.mined.push(...ids);
+        return Promise.resolve();
+      };
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      const t0 = w.clock();
+      await q.idle();
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+      expect(w.clock() - t0).toBeGreaterThanOrEqual(90_000);
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", stage: "done" });
+    });
+
+    it("stops on a lost sign-in of kf.c, and an edit of the item then stays a local one", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      w.kfc.mine = () => Promise.reject(new AuthError(401, "https://decks.keyforge.cards/x", null));
+      const asked: string[] = [];
+      w.kfc.locate = each((_id, text) => {
+        asked.push(text);
+        return Promise.resolve("ok");
+      });
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()[0]?.status).toBe("queued");
+      expect(q.status().banner).toBe("Sign in to keyforge.cards again");
+      expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+      // Not in the collection, and the code is still there: no locate, no waiting.
+      expect(asked).toEqual([]);
+      expect(q.queue()[0]?.status).toBe("queued");
+      expect(JSON.stringify(w.kv.data["scan.queue"])).toContain(codeN(1));
     });
   });
 
@@ -3077,7 +3219,8 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
       asked.length = 0;
       expect(await q.setLocation(a.id, "Shelf")).toEqual({ ok: true, slot: "Shelf" });
       expect(await q.setLocation(c.id, "Shelf 2")).toEqual({ ok: true, slot: "Shelf 2" });
-      expect(asked).toEqual([]);
+      // The claimed deck is in the collection of kf.c now: PUT /locations; the clone is copy only.
+      expect(asked).toEqual(["Shelf"]);
       expect(q.queue().map((i) => i.status)).toEqual(["claimed", "clone"]);
       expect(w.saved.get(a.copyId)?.slot).toBe("Shelf");
       expect(w.saved.get(c.copyId)?.slot).toBe("Shelf 2");
@@ -3225,5 +3368,20 @@ describe("a repeat scan that files an item (review)", () => {
     await q.scan(codeN(1), add);
     await q.idle();
     expect(q.queue()[0]?.slot).toBe("B100");
+  });
+});
+
+describe("a deck URL is marked as mine too", () => {
+  it("calls mine once for the deck of a URL, and not again for a repeat", async () => {
+    const id = "8e1f2a3b-0000-4000-8000-123456789abc";
+    const w = world(() => ({ kind: "owned", deckId: id, name: "N" }));
+    const q = w.make();
+    await q.scan(`https://www.keyforgegame.com/deck-details/${id}`, add);
+    await q.idle();
+    expect(w.mined).toEqual([id]);
+    await q.scan(`https://www.keyforgegame.com/deck-details/${id}`, add);
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(w.mined).toEqual([id]);
   });
 });

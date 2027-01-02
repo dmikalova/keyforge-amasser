@@ -90,3 +90,12 @@ no copy.
   kf.c write both slots as the text ("A105, Shelf 3") over the imported one. A
   clone whose hash is a copy is skipped and listed. A clone of a deck that has
   other clone copies still gets its copy; kf.c gives it a free ordinal.
+
+### Marking a deck as mine (2027-01-02)
+
+A deck that kf.c answers `unknown` for is marked as mine (`POST /api/amasser/mine`), and
+its text is sent again after 1, 2 and 3 minutes. Only an ID that the lookup of the row's
+code gave, or the ID of a row that has no code, is marked. A row that has both an ID and a
+code is not marked, because the file may contradict itself (a wrong ID would add an
+unrelated deck): it is listed as skipped at once. Each mine request counts against the cap
+of requests, and a 429 waits for Retry-After (at most three times).

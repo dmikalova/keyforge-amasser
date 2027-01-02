@@ -1263,7 +1263,7 @@ export class Engine {
           }
         }
       }
-      if (note !== kd.note || tags.join(" ") !== [...kd.tags].sort().join(" ")) {
+      if (note !== kd.note || tags.join(" ") !== kd.tags.toSorted().join(" ")) {
         push.push({ id, note, tags });
       }
       base[id] = {
