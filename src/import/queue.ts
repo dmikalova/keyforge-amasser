@@ -120,6 +120,8 @@ export interface ImportDeps {
   locate(items: LocationItem[]): Promise<Map<string, LocateResult>>;
   /** Keep a copy on kf.c (PUT /api/amasser/copies/{copyId}). */
   saveCopy(copy: Copy): Promise<void>;
+  /** All the copies that kf.c has of the person: read once for each job, before the first copy. */
+  copies(): Promise<Copy[]>;
   now(): number;
   sleep(ms: number): Promise<void>;
   /** The most requests of one job (default 1000). */
@@ -155,6 +157,8 @@ export class ImportQueue {
   /** The requests of this job, and the time of the last one. */
   private requests = 0;
   private copyRequests = 0;
+  /** The copies that kf.c had when the job began to write copies, and the ones it wrote since. */
+  private held: { byId: Map<string, Copy>; byDeck: Map<string, Copy[]> } | null = null;
   private lastPut = Number.NEGATIVE_INFINITY;
   /** The sleeps that a cancel, a reset or a new job ends at once. */
   private naps = new Set<() => void>();
@@ -250,6 +254,7 @@ export class ImportQueue {
     this.unsaved = 0;
     this.requests = 0;
     this.copyRequests = 0;
+    this.held = null;
     this.wake();
     this.kick();
     return { ok: true, status: this.status() };
@@ -400,6 +405,7 @@ export class ImportQueue {
   async reset(): Promise<void> {
     await this.load();
     this.job = null;
+    this.held = null;
     this.wake();
     await this.d.kv.remove([key]);
   }
@@ -639,7 +645,7 @@ export class ImportQueue {
       history: [{ at: this.d.now(), slot: it.l, status }],
       dirty: false,
     };
-    const done = async (outcome: "ok" | "refused" | "off"): Promise<boolean> => {
+    const done = async (outcome: "ok" | "refused" | "off" | "held"): Promise<boolean> => {
       if (!this.live(job)) {
         return false;
       }
@@ -655,6 +661,8 @@ export class ImportQueue {
           job.seen[seenKey(it)] = it.i;
         } else if (outcome === "refused") {
           this.skip(job, it.n, it.l, "keyforge.cards refused this text or deck ID");
+        } else if (outcome === "held") {
+          this.skip(job, it.n, it.l, "This clone is a copy on keyforge.cards already");
         }
       }
       // A clone of a job whose copies are off stays: it goes by the text route.
@@ -666,6 +674,39 @@ export class ImportQueue {
       }
       return true;
     };
+    // What kf.c holds: one read for the job. A copy that exists stays as it is (its history and
+    // name are not replaced), and a deck that has a main copy with another ID (a deck: copy) gets
+    // no second one: kf.c would write the text of both ("A105, Shelf 3") over the imported text.
+    if (this.held === null) {
+      if (!(await this.gap(job))) {
+        return false;
+      }
+      this.lastPut = this.d.now();
+      try {
+        const all = await this.d.copies();
+        const byId = new Map(all.map((c) => [c.copyId, c]));
+        const byDeck = new Map<string, Copy[]>();
+        for (const c of all) {
+          if (c.deckId !== null) {
+            byDeck.set(c.deckId, [...(byDeck.get(c.deckId) ?? []), c]);
+          }
+        }
+        this.held = { byId, byDeck };
+      } catch (e) {
+        if (e instanceof AuthError) {
+          return this.stop(job, "error", "Sign in to keyforge.cards again");
+        }
+        return done("off");
+      }
+    }
+    const id = it.d as string;
+    const others = this.held.byDeck.get(id) ?? [];
+    if (
+      this.held.byId.has(copy.copyId) ||
+      (!clone && others.some((c) => !c.clone && c.copyId !== copy.copyId && (c.slot ?? "") !== ""))
+    ) {
+      return done("held");
+    }
     let limited = 0;
     for (let fails = 0; this.live(job);) {
       if (!(await this.gap(job))) {
@@ -677,6 +718,8 @@ export class ImportQueue {
       this.lastPut = this.d.now();
       try {
         await this.d.saveCopy(copy);
+        this.held.byId.set(copy.copyId, copy);
+        this.held.byDeck.set(id, [...others, copy]);
         return done("ok");
       } catch (e) {
         if (e instanceof AuthError) {

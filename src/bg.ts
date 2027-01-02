@@ -201,6 +201,7 @@ const importQueue = new ImportQueue({
   deckForCode: (code) => new Mv(f).deckForCode(code),
   locate: async (items) => kfc.locate(await kfcToken(), items),
   saveCopy: async (c) => kfc.saveCopy(await kfcToken(), c),
+  copies: async () => kfc.copies(await kfcToken()),
   now: Date.now,
   sleep: keepAlive,
 });
