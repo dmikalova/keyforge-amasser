@@ -3,6 +3,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { importEngine } from "../src/engine/import.ts";
 import { ImportQueue } from "../src/import/queue.ts";
 import { AuthError, HttpError } from "../src/http.ts";
+import { codeHash } from "../src/scan/code.ts";
+import type { Copy } from "../src/scan/queue.ts";
 import { type LocateResult, type LocationItem, locKey } from "../src/sites/kfc.ts";
 import { MvRateLimit } from "../src/sites/mv.ts";
 import { MemoryKV } from "./fakes.ts";
@@ -59,6 +61,16 @@ const world = () => {
     /** While set, a sleep never ends, like a 10 minute pause. */
     sleepHold: false,
     maxRequests: undefined as number | undefined,
+    maxCopyRequests: undefined as number | undefined,
+    /** The copies of kf.c (PUT /api/amasser/copies/{id}), with the clone ordinal that the server gave. */
+    copies: new Map<string, { copy: Copy; n: number }>(),
+    copyCalls: [] as Copy[],
+    copyAt: [] as number[],
+    /** What the copy route answers: a 400, a 429 (count), a network failure, or 401. */
+    copyMode: "normal" as "normal" | "refused" | "down" | "auth",
+    copy429: 0,
+    /** The order of all the kf.c requests: "text" or "copy". */
+    order: [] as string[],
   };
   const make = () =>
     new ImportQueue({
@@ -79,7 +91,58 @@ const world = () => {
         const id = w.codes.get(code);
         return id === undefined ? null : { id, name: null };
       },
+      saveCopy: (c) => {
+        w.copyCalls.push(c);
+        w.copyAt.push(t);
+        w.order.push("copy");
+        if (w.copy429 > 0) {
+          w.copy429--;
+          const e = new HttpError(429, "https://decks.keyforge.cards/x", null);
+          e.retryAfterMs = w.retryAfter;
+          return Promise.reject(e);
+        }
+        if (w.copyMode === "down") {
+          return Promise.reject(new Error("net"));
+        }
+        if (w.copyMode === "auth") {
+          return Promise.reject(new AuthError(401, "https://decks.keyforge.cards/x", null));
+        }
+        // The server: a scan copy has its hash as ID, a slot is at most 32 characters, trimmed.
+        if (
+          w.copyMode === "refused" ||
+          !/^[0-9a-f]{64}$/.test(c.copyId) ||
+          (c.hash !== null && c.hash !== c.copyId) ||
+          runes(c.slot ?? "") > 32 ||
+          !["owned", "clone"].includes(c.status)
+        ) {
+          return Promise.reject(new HttpError(400, "https://decks.keyforge.cards/x", null));
+        }
+        const old = w.copies.get(c.copyId);
+        let n = old?.n ?? 0;
+        if (c.clone && (old === undefined || old.copy.deckId !== c.deckId || !old.copy.clone)) {
+          // The first ordinal that no other copy holds and no text has.
+          n = 1;
+          while (
+            [...w.copies.values()].some((o) => o.copy.deckId === c.deckId && o.n === n) ||
+            w.texts.has(locKey(c.deckId ?? "", n))
+          ) {
+            n++;
+          }
+        }
+        w.copies.set(c.copyId, { copy: c, n });
+        if (c.clone && (old === undefined || old.copy.slot !== c.slot)) {
+          w.texts.set(locKey(c.deckId ?? "", n), c.slot ?? "");
+        } else if (!c.clone && (old === undefined || old.copy.slot !== c.slot)) {
+          const slots = [...w.copies.values()]
+            .filter((o) => o.copy.deckId === c.deckId && !o.copy.clone && o.copy.slot)
+            .map((o) => o.copy.slot as string)
+            .sort();
+          w.texts.set(locKey(c.deckId ?? ""), slots.join(", "));
+        }
+        return Promise.resolve();
+      },
       locate: (items) => {
+        w.order.push("text");
         w.writes.push(items);
         w.at.push(t);
         const raw = items as unknown as { clone?: unknown }[];
@@ -140,6 +203,7 @@ const world = () => {
         return Promise.resolve();
       },
       ...(w.maxRequests === undefined ? {} : { maxRequests: w.maxRequests }),
+      ...(w.maxCopyRequests === undefined ? {} : { maxCopyRequests: w.maxCopyRequests }),
     });
   return { w, make };
 };
@@ -717,5 +781,282 @@ describe("the Archivist import", () => {
     expect(await e.parse(csv(line({ mv: uid(1) })))).toMatchObject({ ok: true });
     expect(await e.status()).toMatchObject({ state: "none" });
     expect(await e.cancel()).toMatchObject({ state: "none" });
+  });
+
+  describe("the copy with the code hash", () => {
+    const codeA = "ABCDE-FGHJK-LMNPQ";
+    const codeB = "BCDEF-GHJKL-MNPQR";
+    const cloneCode = "CDEFG-HJKLM-NPQRS";
+
+    it("stores a copy for a row with an ID and a code: hash, deck, text as the slot", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA, label: "C1", pos: "24" })), "space");
+      await q.idle();
+      const hash = await codeHash(codeA);
+      expect(w.copyCalls).toHaveLength(1);
+      expect(w.copyCalls[0]).toMatchObject({
+        copyId: hash,
+        hash,
+        deckId: uid(1),
+        slot: "C1 24",
+        status: "owned",
+        clone: false,
+        history: [{ slot: "C1 24", status: "owned" }],
+      });
+      expect(w.texts.get(locKey(uid(1)))).toBe("C1 24");
+      expect(q.status()).toMatchObject({ state: "done", applied: 1, pending: 0, message: "" });
+    });
+
+    it("finds the deck of a code first, then stores the copy; the code is never stored or sent", async () => {
+      const { make, w } = world();
+      w.known.add(uid(2));
+      w.codes.set(codeA, uid(2));
+      const q = make();
+      await q.start(csv(line({ code: codeA })), "space");
+      await q.idle();
+      const hash = await codeHash(codeA);
+      expect(w.copyCalls[0]).toMatchObject({ copyId: hash, deckId: uid(2) });
+      expect(JSON.stringify(w.copyCalls)).not.toContain(codeA);
+      expect(JSON.stringify(w.writes)).not.toContain(codeA);
+      expect(stored(w)).not.toContain(codeA);
+      expect(JSON.stringify(q.status())).not.toContain(codeA);
+    });
+
+    it("keeps the hash, not the code, while the job waits", async () => {
+      const { make, w } = world();
+      w.sleepHold = true;
+      w.kfc429 = 100;
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA })), "space");
+      await new Promise((r) => setTimeout(r, 5));
+      const hash = await codeHash(codeA);
+      expect(stored(w)).toContain(hash);
+      expect(stored(w)).not.toContain(codeA);
+      await q.cancel();
+    });
+
+    it("stores no copy for a row that has only an ID, or a code that is not a deck code", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      w.known.add(uid(3));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1) }), line({ mv: uid(3), code: "X1" })), "space");
+      await q.idle();
+      expect(w.copyCalls).toEqual([]);
+      expect(q.status()).toMatchObject({ state: "done", applied: 2 });
+    });
+
+    it("stores no copy for a deck that kf.c does not have", async () => {
+      const { make, w } = world();
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA })), "space");
+      await q.idle();
+      expect(w.copyCalls).toEqual([]);
+      expect(q.status()).toMatchObject({ state: "done", applied: 0, skipped: 1 });
+    });
+
+    it("writes the text first, then the copy, with the same text: no fight", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA, label: "B2", pos: "5" })), "space");
+      await q.idle();
+      expect(w.order).toEqual(["text", "copy"]);
+      // The server derives the main text from the slots of the copies: the same text.
+      expect(w.texts.get(locKey(uid(1)))).toBe("B2 5");
+      expect(w.copyCalls[0]?.slot).toBe("B2 5");
+    });
+
+    it("writes a clone by its copy only, so that the text is not there twice", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(
+        csv(
+          line({ mv: uid(1), code: codeA, label: "C1", pos: "1" }),
+          line({ mv: uid(1), code: `C-${cloneCode}`, clone: "true", label: "D2", pos: "3" }),
+        ),
+        "space",
+      );
+      await q.idle();
+      const clone = w.copyCalls.find((c) => c.clone);
+      expect(clone).toMatchObject({
+        copyId: await codeHash(cloneCode),
+        deckId: uid(1),
+        slot: "D2 3",
+        status: "clone",
+      });
+      const cloneTexts = [...w.texts.keys()].filter((k) => k.includes("#"));
+      expect(cloneTexts).toEqual([locKey(uid(1), 1)]);
+      expect(w.texts.get(locKey(uid(1), 1))).toBe("D2 3");
+      expect(w.writes.flat().some((x) => x.clone !== undefined)).toBe(false);
+      expect(q.status()).toMatchObject({ state: "done", applied: 2, pending: 0 });
+    });
+
+    it("a clone without a code still goes by the text route", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), clone: "true", label: "D2", pos: "3" })), "space");
+      await q.idle();
+      expect(w.copyCalls).toEqual([]);
+      expect(w.writes.flat()).toEqual([{ deckId: uid(1), location: "D2 3", clone: 1 }]);
+    });
+
+    it("importing the same file again changes nothing", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      const file = csv(
+        line({ mv: uid(1), code: codeA, label: "C1", pos: "1" }),
+        line({ mv: uid(1), code: `C-${cloneCode}`, clone: "true", label: "D2", pos: "3" }),
+      );
+      const q = make();
+      await q.start(file, "space");
+      await q.idle();
+      const texts = new Map(w.texts);
+      await q.start(file, "space");
+      await q.idle();
+      expect(new Map(w.texts)).toEqual(texts);
+      expect(w.copies.size).toBe(2);
+    });
+
+    it("makes all its requests at least a second apart, texts and copies", async () => {
+      const { make, w } = world();
+      for (let i = 1; i <= 3; i++) {
+        w.known.add(uid(i));
+      }
+      const q = make();
+      const codes = [codeA, codeB, cloneCode];
+      await q.start(csv(...codes.map((c, i) => line({ mv: uid(i + 1), code: c }))), "space");
+      await q.idle();
+      const at = [...w.at, ...w.copyAt].sort((a, b) => a - b);
+      expect(w.copyCalls).toHaveLength(3);
+      for (let i = 1; i < at.length; i++) {
+        expect((at[i] as number) - (at[i - 1] as number)).toBeGreaterThanOrEqual(1000);
+      }
+    });
+
+    it("keeps the texts when kf.c does not take the copies, and says so", async () => {
+      const { make, w } = world();
+      w.copyMode = "down";
+      w.known.add(uid(1));
+      w.known.add(uid(2));
+      const q = make();
+      await q.start(
+        csv(line({ mv: uid(1), code: codeA }), line({ mv: uid(2), code: codeB })),
+        "space",
+      );
+      await q.idle();
+      expect(q.status()).toMatchObject({
+        state: "done",
+        applied: 2,
+        pending: 0,
+        message: expect.stringContaining("not saved for a quick lookup"),
+      });
+      // No more copy requests after the switch-off: 3 failures on the first deck.
+      expect(w.copyCalls).toHaveLength(3);
+      expect(w.texts.size).toBe(2);
+    });
+
+    it("a clone goes by the text route when the copies are off", async () => {
+      const { make, w } = world();
+      w.copyMode = "down";
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(
+        csv(line({ mv: uid(1), code: `C-${cloneCode}`, clone: "true", label: "D2", pos: "3" })),
+        "space",
+      );
+      await q.idle();
+      expect(w.writes.flat()).toEqual([{ deckId: uid(1), location: "D2 3", clone: 1 }]);
+      expect(q.status()).toMatchObject({ state: "done", applied: 1, pending: 0 });
+    });
+
+    it("a refused copy is no failure of the job", async () => {
+      const { make, w } = world();
+      w.copyMode = "refused";
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA })), "space");
+      await q.idle();
+      expect(q.status()).toMatchObject({ state: "done", applied: 1, pending: 0 });
+      expect(q.status().message).toContain("not saved");
+    });
+
+    it("a refused clone copy is a skipped row", async () => {
+      const { make, w } = world();
+      w.copyMode = "refused";
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(
+        csv(line({ mv: uid(1), code: `C-${cloneCode}`, clone: "true", label: "D2", pos: "3" })),
+        "space",
+      );
+      await q.idle();
+      expect(q.status()).toMatchObject({ state: "done", applied: 0, skipped: 1 });
+    });
+
+    it("waits after a 429 of the copy route and goes on", async () => {
+      const { make, w } = world();
+      w.copy429 = 1;
+      w.retryAfter = 45_000;
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA })), "space");
+      await q.idle();
+      expect(w.slept.some((ms) => ms >= 45_000)).toBe(true);
+      expect(w.copies.size).toBe(1);
+      expect(q.status()).toMatchObject({ state: "done", message: "" });
+    });
+
+    it("stops the job when the sign-in to kf.c is lost", async () => {
+      const { make, w } = world();
+      w.copyMode = "auth";
+      w.known.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA })), "space");
+      await q.idle();
+      expect(q.status()).toMatchObject({
+        state: "error",
+        message: "Sign in to keyforge.cards again",
+      });
+      expect(stored(w)).not.toContain(codeA);
+    });
+
+    it("has its own cap of copy requests: the texts go on", async () => {
+      const { make, w } = world();
+      w.maxCopyRequests = 1;
+      w.known.add(uid(1));
+      w.known.add(uid(2));
+      const q = make();
+      await q.start(
+        csv(line({ mv: uid(1), code: codeA }), line({ mv: uid(2), code: codeB })),
+        "space",
+      );
+      await q.idle();
+      expect(w.copyCalls).toHaveLength(1);
+      expect(q.status()).toMatchObject({ state: "done", applied: 2, pending: 0 });
+      expect(q.status().message).toContain("not saved");
+    });
+
+    it("a cancel while the copies wait leaves no code and no pending deck", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      w.known.add(uid(2));
+      const q = make();
+      w.sleepHold = true;
+      await q.start(
+        csv(line({ mv: uid(1), code: codeA }), line({ mv: uid(2), code: codeB })),
+        "space",
+      );
+      await new Promise((r) => setTimeout(r, 5));
+      await q.cancel();
+      expect(q.status()).toMatchObject({ state: "cancelled", pending: 0 });
+      expect(stored(w)).not.toContain(codeA);
+      expect(stored(w)).not.toContain(codeB);
+    });
   });
 });
