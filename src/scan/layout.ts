@@ -208,10 +208,7 @@ const litRe = (lit: string): string =>
 
 /** LooseRe is the regex of a slot of a box on the upper-case text: group 1 is the position. */
 const looseRe = (parts: string[], w: number, suffix: string): RegExp => {
-  const lead = parts
-    .filter((p) => p !== "")
-    .map(litRe)
-    .filter((p) => p !== "");
+  const lead = parts.filter((p) => p !== "");
   const tail = litRe(suffix);
   return new RegExp(
     `^${lead.map((p) => p + gap).join("")}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
@@ -219,12 +216,36 @@ const looseRe = (parts: string[], w: number, suffix: string): RegExp => {
   );
 };
 
+/** A number index may be typed without its leading zeros ("1 05" for the box 01). */
+const numRe = (n: number): string => `0*${n}`;
+
 const boxRe = (b: Box): RegExp =>
   looseRe(
-    [b.prefix, b.primary, b.sep, b.secondary === null ? "" : pad(b.secondary, b.secondaryPad)],
+    [
+      litRe(b.prefix),
+      b.primaryNum === null ? litRe(b.primary) : numRe(b.primaryNum),
+      litRe(b.sep),
+      b.secondary === null ? "" : numRe(b.secondary),
+    ],
     width(b),
     b.suffix,
   );
+
+/** The heads that a text of a person can start with: the index numbers with or without zeros. */
+const looseKeys = (b: Box): string[] => {
+  const keys = new Set<string>();
+  const primaries = new Set([b.primary, b.primaryNum === null ? b.primary : String(b.primaryNum)]);
+  const seconds =
+    b.secondary === null
+      ? [null]
+      : [...new Set([pad(b.secondary, b.secondaryPad), String(b.secondary)])];
+  for (const p of primaries) {
+    for (const sec of seconds) {
+      keys.add(squash(`${b.prefix}${p}${sec === null ? "" : `${b.sep}${sec}`}`));
+    }
+  }
+  return [...keys];
+};
 
 const headOf = (b: {
   prefix: string;
@@ -862,10 +883,22 @@ class Order {
     }
     const b = this.base;
     const w = width({ ...b, capacity: b.baseCapacity });
-    const lead = litRe(this.lead);
+    // The parts before the new number, each with a gap after it (prefix, primary, sep).
+    const parts =
+      b.secondary !== null
+        ? [
+            litRe(b.prefix),
+            b.primaryNum === null ? litRe(b.primary) : numRe(b.primaryNum),
+            litRe(b.sep),
+          ]
+        : [litRe(b.prefix)];
+    const lead = parts
+      .filter((p) => p !== "")
+      .map((p) => p + gap)
+      .join("");
     const tail = litRe(b.suffix);
     const m = new RegExp(
-      `^${lead === "" ? "" : lead + gap}(\\d+)${gap}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
+      `^${lead}(\\d+)${gap}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
       "u",
     ).exec(text);
     if (m === null || Number(m[2]) >= b.baseCapacity) {
@@ -983,14 +1016,19 @@ interface Matcher {
 
 const index = (
   boxes: readonly Box[],
-  key: (b: Box) => string,
+  keys: (b: Box) => string[],
 ): Map<number, Map<string, number[]>> => {
   const out = new Map<number, Map<string, number[]>>();
   boxes.forEach((b, i) => {
-    const k = key(b);
-    const m = out.get(k.length) ?? new Map<string, number[]>();
-    m.set(k, [...(m.get(k) ?? []), i]);
-    out.set(k.length, m);
+    for (const k of keys(b)) {
+      const m = out.get(k.length) ?? new Map<string, number[]>();
+      const list = m.get(k) ?? [];
+      if (!list.includes(i)) {
+        list.push(i);
+      }
+      m.set(k, list);
+      out.set(k.length, m);
+    }
   });
   return out;
 };
@@ -1002,8 +1040,8 @@ const matcherOf = (layout: readonly Box[]): Matcher => {
   let m = matchers.get(layout);
   if (m === undefined) {
     m = {
-      exact: index(layout, (b) => b.head),
-      loose: index(layout, (b) => squash(b.head)),
+      exact: index(layout, (b) => [b.head]),
+      loose: index(layout, looseKeys),
       res: [],
       order: layout.every((b) => b.reserved) ? null : new Order(layout),
     };

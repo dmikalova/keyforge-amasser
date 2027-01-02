@@ -915,3 +915,51 @@ describe("a slot that a person wrote: separators only between the parts", () => 
     expect(tolerant).toBeLessThan(1500);
   });
 });
+
+describe("a typed slot with leading zeros and a prefix", () => {
+  const zeros = boxesOf({
+    v: 2,
+    groups: [{ primary: { kind: "numbers", from: 1, to: 3, leadingZeros: 2 }, capacity: 100 }],
+  });
+
+  it("reads the unpadded number of a padded box, like a new box", () => {
+    expect(splitSlot(zeros, "0105")).toEqual({ box: "01", pos: 5 });
+    expect(splitSlot(zeros, "1 05")).toEqual({ box: "01", pos: 5 });
+    expect(splitSlot(zeros, "01-05")).toEqual({ box: "01", pos: 5 });
+    expect(splitSlot(zeros, "3.99")).toEqual({ box: "03", pos: 99 });
+    // A new box after the last one.
+    expect(splitSlot(zeros, "4 05")).toEqual({ box: "04", pos: 5 });
+    expect(splitSlot(zeros, "04-05")).toEqual({ box: "04", pos: 5 });
+    expect(splitSlot(zeros, "1 0 5")).toBeNull();
+  });
+
+  it("marks such a text as taken, so that the pick does not give its slot", () => {
+    const taken = takenFromSlots(zeros, ["1 05"]);
+    expect(taken.get("01")).toEqual([[5, 5]]);
+    expect(slot(nextSlot(zeros, filled(["0105"], "0104"), "append"))).toBe("0106");
+    expect(canonicalSlot(zeros, "1 05")).toBe("0105");
+  });
+
+  it("reads a secondary index with leading zeros, and a prefix with a separator", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          prefix: "K",
+          primary: { kind: "numbers", from: 1, to: 6, leadingZeros: 2 },
+          secondary: { from: 1, to: 6, leadingZeros: 2 },
+          sep: "-",
+          capacity: 100,
+        },
+      ],
+    });
+    expect(b[0]?.id).toBe("K01-01");
+    expect(splitSlot(b, "K 1 1 05")).toEqual({ box: "K01-01", pos: 5 });
+    expect(splitSlot(b, "K01-01-05")).toEqual({ box: "K01-01", pos: 5 });
+    // New boxes after the last one (K06-07): every gap, with and without the zeros.
+    expect(splitSlot(b, "K 6 7 05")).toEqual({ box: "K06-07", pos: 5 });
+    expect(splitSlot(b, "K 6 6 05")).toEqual({ box: "K06-06", pos: 5 });
+    expect(splitSlot(b, "K06-0705")).toEqual({ box: "K06-07", pos: 5 });
+    expect(splitSlot(b, "K 6 7 0 5")).toBeNull();
+  });
+});
