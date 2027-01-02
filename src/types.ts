@@ -128,6 +128,7 @@ export type Request =
   | { type: "SCAN_SET_LOCATION"; id: unknown; text: unknown }
   | { type: "SCAN_STATUS" }
   | { type: "MV_SYNC_STATUS" }
+  | { type: "SCAN_ASSIGN" }
   | { type: "SCAN_REFRESH_ACCOUNT" }
   | { type: "SCAN_SETTINGS"; settings?: unknown }
   | { type: "IMPORT_ARCHIVIST_PARSE"; text: unknown; separator?: unknown }
@@ -178,6 +179,12 @@ export interface State {
   connecting: boolean;
   /** The Master Vault account behind the cookie that a scan registers with now (no token), or null. */
   scanAccount: { id: string; name: string } | null;
+  /** The slot that each Archivist fill policy would give next, or null when none. */
+  scanFillExamples: { lowest: string | null; last: string | null };
+  /** The Archivist is on and the layout has no free slot, or there is no layout. */
+  scanNoSlots: boolean;
+  /** The items in the scan queue that lack a slot (the Archivist is on). */
+  scanBacklog: number;
   /** Why scanAccount is null: no-access, signed-out or unknown; "ok" when it is set. */
   scanAccountState: "ok" | "no-access" | "signed-out" | "unknown";
   /** When the answer was made (ms, only grows): the page drops an older answer. */

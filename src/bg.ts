@@ -8,7 +8,8 @@ import { AuthError, type Fetch, HttpError, sleep } from "./http.ts";
 import { scanAccountReader } from "./scan/account.ts";
 import { importEngine } from "./engine/import.ts";
 import { ImportQueue } from "./import/queue.ts";
-import { type ScanOpts, ScanQueue, type ScanSettings } from "./scan/queue.ts";
+import { type ScanOpts, ScanQueue } from "./scan/queue.ts";
+import { normalizeScanSettings, type ScanSettings } from "./scan/settings.ts";
 import { codePart, errorFields, type LogFields, route, siteOf } from "./log.ts";
 import { buildReport, type ErrorReport } from "./report.ts";
 import { dokBase } from "./sites/dok.ts";
@@ -160,7 +161,7 @@ runOf = () => engine.currentRun();
 // The scan queue (ADR 0001). It runs in the service worker, so that it goes on
 // when the scan page is closed. The page drives it by the bridge messages.
 const scanSettings = async (): Promise<ScanSettings> =>
-  (await store.meta<ScanSettings>("scanSettings")) ?? { layout: "", fillGaps: false };
+  normalizeScanSettings(await store.meta<unknown>("scanSettings"));
 
 const kfcToken = async (): Promise<string> => {
   const a = (await store.accounts("kfc")).find((x) => !x.signedOut);
@@ -494,6 +495,7 @@ const state = async (): Promise<State> => {
     access: await accessAll(),
     connecting: await engine.connectPending(),
     ...(await scanAccount.get()),
+    ...(await scanEngine.archivist()),
   };
 };
 
@@ -692,7 +694,9 @@ const handle = async (r: Request): Promise<unknown> => {
     case "IMPORT_ARCHIVIST_CANCEL":
       return importEngineApi.cancel();
     case "SCAN_SETTINGS":
-      return scanEngine.scanSettings(r.settings as ScanSettings | undefined);
+      return scanEngine.scanSettings(r.settings);
+    case "SCAN_ASSIGN":
+      return scanEngine.assign();
     case "CLONE_LINK":
       await scanEngine.linkClone(r.copyId, r.to as { code: string });
       return { ok: true };

@@ -106,7 +106,7 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
       saved.set(c.copyId, structuredClone(c));
     }),
   };
-  const settings: ScanSettings = { layout, fillGaps: false };
+  const settings: ScanSettings = { layout, enabled: true, rescan: "keep", fill: "last" };
   const kv = new MemoryKV();
   const make = (pacer?: MvPacer) =>
     new ScanQueue({
@@ -221,7 +221,8 @@ describe("ScanQueue", () => {
     await q.idle();
     expect(w.mvCalls).toHaveLength(2);
     expect(q.queue().find((i) => i.id === third.id)).toMatchObject({
-      message: "Already filed at B100",
+      slot: "B100",
+      message: "",
       name: `Deck ${uuidOf(codeN(1))}`,
     });
   });
@@ -283,7 +284,7 @@ describe("ScanQueue", () => {
         ?.history.map((h) => h.slot),
     ).toEqual(["B100", "B102"]);
     // Fill gaps now takes the freed B100.
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     await q.scan(codeN(3), add);
     await q.idle();
     expect(q.queue().at(-1)?.slot).toBe("B100");
@@ -291,8 +292,9 @@ describe("ScanQueue", () => {
 
   it("files nothing and saves no copy when File away is off", async () => {
     const w = world((c) => created(c));
+    w.settings.enabled = false;
     const q = w.make();
-    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.scan(codeN(1));
     await q.idle();
     expect(q.queue()[0]?.slot).toBeNull();
     expect(w.saved.size).toBe(0);
@@ -523,7 +525,7 @@ describe("ScanQueue review fixes", () => {
 
   it("gives a new slot in Refile also with fill gaps", async () => {
     const w = world((c) => created(c));
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
@@ -642,7 +644,7 @@ describe("desktop engine", () => {
   const make = async () => {
     const { desktopEngine } = await import("../src/engine/scan.ts");
     const w = world((c) => created(c));
-    let stored: ScanSettings = { layout, fillGaps: false };
+    let stored: ScanSettings = { layout, enabled: true, rescan: "keep", fill: "last" };
     const e = desktopEngine(w.make(), {
       get: () => Promise.resolve(stored),
       set: (s) => {
@@ -682,10 +684,24 @@ describe("desktop engine", () => {
 
   it("reads and writes the scan settings", async () => {
     const { e } = await make();
-    expect(await e.scanSettings()).toEqual({ layout, fillGaps: false });
+    expect(await e.scanSettings()).toEqual({
+      layout,
+      enabled: true,
+      rescan: "keep",
+      fill: "last",
+    });
+    // An old page sends fillGaps: it becomes fill, and the new fields keep their value.
     expect(await e.scanSettings({ layout: "A1 10", fillGaps: true })).toEqual({
       layout: "A1 10",
-      fillGaps: true,
+      enabled: true,
+      rescan: "keep",
+      fill: "lowest",
+    });
+    expect(await e.scanSettings({ enabled: false, rescan: "assign", fill: "last" })).toEqual({
+      layout: "A1 10",
+      enabled: false,
+      rescan: "assign",
+      fill: "last",
     });
   });
 
@@ -982,7 +998,7 @@ describe("taken ranges of kf.c", () => {
 
   it("steers fill gaps to the lowest free position", async () => {
     const w = world((c) => created(c));
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     w.takenNow.v = new Map([
       [
         "B1",
@@ -1000,7 +1016,7 @@ describe("taken ranges of kf.c", () => {
 
   it("reads the ranges again for a new run: a slot that only kf.c frees comes back", async () => {
     const w = world((c) => created(c));
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     w.takenNow.v = new Map([["B1", [[0, 1]]]]);
     const q = w.make();
     const first = await q.scan(codeN(1), add);
@@ -1024,7 +1040,7 @@ describe("taken ranges of kf.c", () => {
 
   it("gives two quick scans two slots while the ranges are on their way", async () => {
     const w = world((c) => created(c));
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     let release = () => {};
     w.takenGate.p = new Promise<void>((r) => (release = r));
     const q = w.make();
@@ -1120,7 +1136,7 @@ describe("sync with kf.c", () => {
 
   it("frees the slot of a copy that was deleted on the site, after a sync that a scan starts", async () => {
     const w = world((c) => created(c));
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     const q = w.make();
     await fill(q, 3);
     const gone = [...w.saved.values()].find((c) => c.slot === "B101") as Copy;
@@ -1243,7 +1259,7 @@ describe("sync that does not block the scans", () => {
 
   it("stores a scan before it waits for its place, and places it after a restart", async () => {
     const w = world((c) => created(c));
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     w.takenGate.p = new Promise<void>(() => {});
     const q = w.make();
     void q.scan(codeN(1), add);
@@ -1462,7 +1478,8 @@ describe("placing and the sync", () => {
     const w = world((c) => created(c));
     const q = w.make();
     await q.load();
-    w.settingsFail.n = 1;
+    // The first read is the scan's own (it falls back), the second is the pick's.
+    w.settingsFail.n = 2;
     await expect(q.scan(codeN(1), add)).rejects.toThrow();
     expect(q.queue()).toHaveLength(0);
     expect(q.status().left).toBe(0);
@@ -1699,30 +1716,27 @@ describe("a layout made by the editor (JSON, version 2)", () => {
   const editor =
     '{"v":2,"groups":[{"primary":{"kind":"letters","from":"A","to":"C"},"secondary":{"from":1,"to":6},"capacity":100}]}';
 
-  it("files in append, fill gaps and reserved-box modes without a layout error", async () => {
-    const modes: [string, ScanOpts, boolean][] = [
-      ["append", add, false],
-      ["fillGaps", add, true],
-      ["reserved", { ...add, reservedBox: "B3" }, false],
-    ];
-    for (const [name, opts, fillGaps] of modes) {
+  it("files with both fill policies without a layout error", async () => {
+    for (const fill of ["last", "lowest"] as const) {
       const w = world((c) => created(c));
       w.settings.layout = editor;
-      w.settings.fillGaps = fillGaps;
+      w.settings.fill = fill;
       const q = w.make();
-      const a = await q.scan(codeN(1), opts);
-      const b = await q.scan(codeN(2), opts);
+      const a = await q.scan(codeN(1), add);
+      const b = await q.scan(codeN(2), add);
       await q.idle();
       const rows = q.queue();
       expect(rows.map((r) => r.message).join("")).not.toContain("Fix the box layout");
       const slots = [a, b].map((x) => rows.find((r) => r.id === x.id)?.slot);
-      expect(slots).toEqual(name === "reserved" ? ["B300", "B301"] : ["A100", "A101"]);
+      expect(slots).toEqual(["A100", "A101"]);
     }
   });
 
   it("reads the same layout in the scan settings of the engine", async () => {
-    const { parseScanSettings } = await import("../src/engine/scan.ts");
-    expect(parseScanSettings({ layout: editor, fillGaps: false }).layout).toBe(editor);
+    const { parseScanSettings, defaultScanSettings } = await import("../src/scan/settings.ts");
+    expect(
+      parseScanSettings({ layout: editor, fillGaps: false }, defaultScanSettings()).layout,
+    ).toBe(editor);
     expect(parseLayout(editor).errors).toBeUndefined();
     expect(parseLayout(editor).boxes).toHaveLength(18);
   });
@@ -1903,7 +1917,8 @@ describe("dismiss all and the counts of the status (T-81)", () => {
     const { desktopEngine } = await import("../src/engine/scan.ts");
     const w = world(answers);
     const e = desktopEngine(w.make(), {
-      get: () => Promise.resolve({ layout, fillGaps: false }),
+      get: () =>
+        Promise.resolve({ layout, enabled: true, rescan: "keep" as const, fill: "last" as const }),
       set: () => Promise.resolve(),
     });
     await e.scan(codeN(4), add);
@@ -1972,12 +1987,14 @@ describe("review fixes of the name and the status (T-80, T-81)", () => {
     await first.scan(codeN(1), add);
     await first.idle();
     const e = desktopEngine(w.make(), {
-      get: () => Promise.resolve({ layout, fillGaps: false }),
+      get: () =>
+        Promise.resolve({ layout, enabled: true, rescan: "keep" as const, fill: "last" as const }),
       set: () => Promise.resolve(),
     });
     expect(await e.status()).toMatchObject({ retryable: 1, dismissable: 1 });
     const e2 = desktopEngine(w.make(), {
-      get: () => Promise.resolve({ layout, fillGaps: false }),
+      get: () =>
+        Promise.resolve({ layout, enabled: true, rescan: "keep" as const, fill: "last" as const }),
       set: () => Promise.resolve(),
     });
     expect(await e2.queue()).toHaveLength(1);
@@ -2012,12 +2029,13 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     await q.idle();
     expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done", slot: "B100" });
     expect(stages).toContain("registered");
-    expect(stages).toContain("labelled");
+    expect(stages).toContain("importing");
+    expect(q.queue()[0]?.message).toBe("");
     expect(asked).toHaveLength(4);
     expect(asked.every((a) => a.text === "B100")).toBe(true);
-    // Backoff: 10 s, 20 s, 40 s between the polls.
+    // Backoff: x1.3 each poll from 5 s.
     const gaps = asked.slice(1).map((a, i) => a.at - (asked[i]?.at ?? 0));
-    expect(gaps).toEqual([10_000, 20_000, 40_000]);
+    expect(gaps).toEqual([6_500, 8_450, 10_985]);
     expect(JSON.stringify([q.queue(), w.kv.data["scan.queue"]])).not.toContain(codeN(1));
   });
 
@@ -2042,7 +2060,7 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     expect(q.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
   });
 
-  it("goes on after a worker restart, and stops after 12 polls with an error that Retry resumes", async () => {
+  it("goes on after a worker restart, and stops after 27 polls with an error that Retry resumes", async () => {
     const w = world((c) => created(c));
     let mode: "unknown" | "ok" = "unknown";
     let polls = 0;
@@ -2053,8 +2071,8 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
-    expect(polls).toBe(12);
-    expect(q.queue()[0]).toMatchObject({ status: "error", stage: "waiting" });
+    expect(polls).toBe(27);
+    expect(q.queue()[0]).toMatchObject({ status: "error", stage: "importing" });
     expect(q.status()).toMatchObject({ retryable: 1, dismissable: 1 });
     mode = "ok";
     await q.retryAll();
@@ -2185,8 +2203,9 @@ describe("a new deck is done when Decks has it (T-294)", () => {
       asked++;
       return Promise.resolve("unknown");
     });
+    w.settings.enabled = false;
     const q = w.make();
-    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.scan(codeN(1));
     await q.idle();
     expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done" });
     expect(asked).toBe(0);
@@ -2265,7 +2284,16 @@ describe("the account of a scan on the status (T-295)", () => {
     });
     const e = desktopEngine(
       w.make(),
-      { get: () => Promise.resolve({ layout, fillGaps: false }), set: () => Promise.resolve() },
+      {
+        get: () =>
+          Promise.resolve({
+            layout,
+            enabled: true,
+            rescan: "keep" as const,
+            fill: "last" as const,
+          }),
+        set: () => Promise.resolve(),
+      },
       account,
     );
     expect(await e.status()).toMatchObject({
@@ -2306,30 +2334,62 @@ describe("the account of a scan on the status (T-295)", () => {
 });
 
 describe("the limits of kf.c on the waiting polls (decks 21e5375)", () => {
-  it("sends one batch for all the waiting decks, never one request each", async () => {
+  it("asks for one deck at a time, the oldest first, and the next one at once when it is done", async () => {
     const w = world((c) => created(c));
-    const sizes: number[] = [];
-    let open = false;
-    let release = () => {};
-    const gate = new Promise<void>((r) => (release = r));
+    const asked: { id: string; at: number }[] = [];
     w.kfc.locate = async (items) => {
-      sizes.push(items.length);
-      await gate;
-      open = true;
-      return new Map(items.map((i) => [locKey(i.deckId), "ok"] as const));
+      for (const i of items) {
+        asked.push({ id: i.deckId, at: w.clock() });
+      }
+      // The oldest deck is not loaded until all three are registered and waiting.
+      return new Map(
+        items.map((i) => {
+          const wait = i.deckId === uuidOf(codeN(1)) && w.mined.length < 3;
+          return [locKey(i.deckId), wait ? "unknown" : "ok"] as const;
+        }),
+      );
     };
+    // A virtual clock: the MV loop and the waiting loop sleep in the same time.
+    w.virtual.on = true;
     const q = w.make();
-    for (let i = 1; i <= 6; i++) {
+    for (let i = 1; i <= 3; i++) {
       await q.scan(codeN(i), add);
     }
-    await new Promise((r) => setTimeout(r, 30));
-    release();
-    await q.idle();
-    expect(open).toBe(true);
-    // The first poll may go out before the others are registered: never more than one per cycle.
-    expect(sizes.reduce((a, b) => a + b, 0)).toBe(6);
-    expect(sizes.length).toBeLessThan(6);
+    await w.drive(() => q.queue().length === 3 && q.queue().every((i) => i.status === "owned"));
+    const ids = asked.map((a) => a.id);
+    // One deck in each request, and the younger decks wait until the oldest is done.
+    const first = uuidOf(codeN(1));
+    const lastOfFirst = ids.lastIndexOf(first);
+    expect(ids.slice(0, lastOfFirst + 1).every((id) => id === first)).toBe(true);
+    expect(lastOfFirst).toBeGreaterThan(0);
+    expect(ids.slice(lastOfFirst + 1)).toEqual([uuidOf(codeN(2)), uuidOf(codeN(3))]);
+    // The next deck is asked at once: no wait between the end of the oldest and its poll.
+    expect(asked[lastOfFirst + 1]!.at).toBe(asked[lastOfFirst]!.at);
     expect(q.queue().every((i) => i.status === "owned")).toBe(true);
+  });
+
+  it("passes a deck that Decks never loads, and goes on with the next one", async () => {
+    const w = world((c) => created(c));
+    const polls = new Map<string, number>();
+    w.kfc.locate = async (items) => {
+      for (const i of items) {
+        polls.set(i.deckId, (polls.get(i.deckId) ?? 0) + 1);
+      }
+      return new Map(
+        items.map(
+          (i) => [locKey(i.deckId), i.deckId === uuidOf(codeN(1)) ? "unknown" : "ok"] as const,
+        ),
+      );
+    };
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.scan(codeN(2), add);
+    await q.idle();
+    expect(polls.get(uuidOf(codeN(1)))).toBe(27);
+    expect(polls.get(uuidOf(codeN(2)))).toBe(1);
+    expect(q.queue().map((i) => i.status)).toEqual(["error", "owned"]);
+    expect(q.queue()[0]).toMatchObject({ stage: "importing" });
+    expect(q.queue()[0]?.message).toContain("has not loaded this deck");
   });
 
   it("backs off the whole loop on a 429 with Retry-After, and does not count it as a poll", async () => {
@@ -2349,12 +2409,12 @@ describe("the limits of kf.c on the waiting polls (decks 21e5375)", () => {
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
-    // Three 429s, then 12 polls that found no deck: the 429s did not use up the 12.
-    expect(at).toHaveLength(3 + 12);
+    // Three 429s, then 27 polls that found no deck: the 429s did not use up the 27.
+    expect(at).toHaveLength(3 + 27);
     expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(90_000);
     // With no Retry-After it waits at least 30 s, and doubles when it repeats.
     expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(60_000);
-    expect(q.queue()[0]).toMatchObject({ status: "error", stage: "waiting" });
+    expect(q.queue()[0]).toMatchObject({ status: "error", stage: "importing" });
   });
 
   it("stops after repeated 429s and keeps the decks waiting", async () => {
@@ -2616,7 +2676,7 @@ describe("Kfc.locationTexts", () => {
 });
 
 describe("one shared timer for the waiting decks (review)", () => {
-  it("polls all the waiting decks on one timer: 50 scans 5 s apart make few requests", async () => {
+  it("polls the oldest deck alone: 50 scans make one request for each poll", async () => {
     const w = world((c) => created(c));
     const sizes: number[] = [];
     w.kfc.locate = async (items) => {
@@ -2631,13 +2691,13 @@ describe("one shared timer for the waiting decks (review)", () => {
     await w.drive(
       () => q.status().left === 0 && q.status().waiting === 0 && q.queue().length === 50,
     );
-    // Each deck gets at most 12 polls, but every poll carries all the decks that wait.
-    expect(sizes.length).toBeLessThanOrEqual(30);
-    expect(Math.max(...sizes)).toBeGreaterThan(10);
+    // Each deck gets at most 27 polls, and every poll carries one deck.
+    expect(sizes.length).toBeLessThanOrEqual(50 * 27);
+    expect(Math.max(...sizes)).toBe(1);
     expect(q.queue().every((i) => i.status === "error")).toBe(true);
   });
 
-  it("asks a deck no more than 12 times", async () => {
+  it("asks a deck no more than 27 times", async () => {
     const w = world((c) => created(c));
     let polls = 0;
     w.kfc.locate = async (items) => {
@@ -2647,7 +2707,7 @@ describe("one shared timer for the waiting decks (review)", () => {
     const q = w.make();
     await q.scan(codeN(1), add);
     await q.idle();
-    expect(polls).toBe(12);
+    expect(polls).toBe(27);
   });
 });
 
@@ -2671,7 +2731,7 @@ describe("a failed read of the texts (review)", () => {
   it("reuses the last good texts, so that an imported label is not handed out twice", async () => {
     const w = world((c) => created(c));
     w.settings.layout = real;
-    w.settings.fillGaps = true;
+    w.settings.fill = "lowest";
     w.textsNow.v = ["A100", "A101"];
     const q = w.make();
     await q.scan(codeN(1), add);
@@ -2781,7 +2841,8 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
   const engineOf = async (q: ScanQueue) => {
     const { desktopEngine } = await import("../src/engine/scan.ts");
     return desktopEngine(q, {
-      get: () => Promise.resolve({ layout, fillGaps: false }),
+      get: () =>
+        Promise.resolve({ layout, enabled: true, rescan: "keep" as const, fill: "last" as const }),
       set: () => Promise.resolve(),
     });
   };
@@ -2826,8 +2887,9 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
       await q.scan(codeN(1), add);
       await q.idle();
       expect(stages).toContain("registered");
-      expect(stages).toContain("labelled");
-      expect(statuses).toContain("waiting");
+      expect(stages).toContain("importing");
+      // A claimed deck keeps its status while it waits.
+      expect(statuses).not.toContain("waiting");
       expect(asked).toEqual(["B100", "B100", "B100"]);
       expect(q.queue()[0]).toMatchObject({
         status: "claimed",
@@ -3172,7 +3234,12 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
       const { q, item, asked } = await owned(() => Promise.resolve(later.answer.shift() ?? "ok"));
       later.answer = ["unknown"];
       expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
-      expect(q.queue()[0]).toMatchObject({ status: "waiting", stage: "labelled", slot: "Box 7" });
+      expect(q.queue()[0]).toMatchObject({
+        status: "waiting",
+        stage: "importing",
+        message: "",
+        slot: "Box 7",
+      });
       await q.idle();
       expect(asked.map((a) => a.text)).toEqual(["Box 7", "Box 7"]);
       expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done", slot: "Box 7" });
@@ -3304,10 +3371,12 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
 describe("a repeat scan of an item without a slot", () => {
   it("files it: scan without filing, then with", async () => {
     const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+    w.settings.enabled = false;
     const q = w.make();
-    const a = await q.scan(codeN(1), { mode: "add", fileAway: false });
+    const a = await q.scan(codeN(1));
     await q.idle();
     expect(q.queue()[0]?.slot).toBeNull();
+    w.settings.enabled = true;
     const again = await q.scan(codeN(1), add);
     await q.idle();
     expect(again.id).toBe(a.id);
@@ -3376,11 +3445,13 @@ describe("a repeat scan that files an item (review)", () => {
     const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
     w.tokenOk.on = false;
     const q = w.make();
-    const first = await q.scan(codeN(1), { mode: "add", fileAway: false });
+    w.settings.enabled = false;
+    const first = await q.scan(codeN(1));
     await q.idle();
     expect(q.queue()[0]?.status).toBe("queued");
     w.tokenOk.on = true;
-    w.settingsFail.n = 1;
+    w.settings.enabled = true;
+    w.settingsFail.n = 2;
     const again = await q.scan(codeN(1), add);
     expect(again.id).toBe(first.id);
     await q.idle();
@@ -3406,5 +3477,198 @@ describe("a deck URL is marked as mine too", () => {
     await q.scan(codeN(1), add);
     await q.idle();
     expect(w.mined).toEqual([id]);
+  });
+});
+
+describe("the Archivist settings (scan round 3)", () => {
+  it("reads an old store: fillGaps becomes fill, the new fields get their defaults", async () => {
+    const { normalizeScanSettings } = await import("../src/scan/settings.ts");
+    expect(normalizeScanSettings({ layout: "A1 5", fillGaps: true })).toEqual({
+      layout: "A1 5",
+      enabled: false,
+      rescan: "keep",
+      fill: "lowest",
+    });
+    expect(normalizeScanSettings({ layout: "A1 5", fillGaps: false }).fill).toBe("last");
+    expect(normalizeScanSettings(undefined)).toEqual({
+      layout: "",
+      enabled: false,
+      rescan: "keep",
+      fill: "lowest",
+    });
+    expect(normalizeScanSettings({ layout: "x", fill: "last", fillGaps: true }).fill).toBe("last");
+  });
+
+  it("refuses a bad field and keeps the old one for a field that is missing", async () => {
+    const { parseScanSettings, defaultScanSettings } = await import("../src/scan/settings.ts");
+    const cur = { ...defaultScanSettings(), layout: "A1 5" };
+    for (const bad of [
+      { enabled: "yes" },
+      { rescan: "refile" },
+      { fill: "first" },
+      { layout: 5 },
+      { layout: "x".repeat(20_001) },
+      { fillGaps: 1 },
+      null,
+    ]) {
+      expect(() => parseScanSettings(bad, cur)).toThrow("bad request");
+    }
+    expect(parseScanSettings({ enabled: true }, cur)).toEqual({ ...cur, enabled: true });
+  });
+
+  it("with the Archivist off it names and marks the deck, gives no slot and keeps the old one", async () => {
+    const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe("B100");
+    w.settings.enabled = false;
+    const again = await q.scan(codeN(1), add);
+    const other = await q.scan(codeN(2), { mode: "refile", fileAway: true });
+    await q.idle();
+    expect(q.queue().find((i) => i.id === again.id)).toMatchObject({ slot: "B100", message: "" });
+    expect(q.queue().find((i) => i.id === other.id)).toMatchObject({
+      status: "owned",
+      slot: null,
+      name: "N",
+    });
+    expect(w.mined).toHaveLength(2);
+    expect(q.allCopies().map((c) => c.slot)).toEqual(["B100", null]);
+  });
+
+  it("rescan assign gives a repeat scan a new slot; keep does not", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    await q.scan(codeN(1));
+    await q.idle();
+    expect(q.allCopies()[0]?.slot).toBe("B100");
+    w.settings.rescan = "assign";
+    await q.scan(codeN(1));
+    await q.idle();
+    expect(q.allCopies()[0]?.slot).toBe("B101");
+    expect(q.allCopies()[0]?.history.map((h) => h.slot)).toEqual(["B100", "B101"]);
+  });
+
+  describe("the state of the page", () => {
+    const filled = async () => {
+      const w = world((c) => created(c));
+      const q = w.make();
+      for (let i = 1; i <= 3; i++) {
+        await q.scan(codeN(i), add);
+      }
+      await q.idle();
+      return { w, q };
+    };
+
+    it("is empty while the Archivist is off", async () => {
+      const w = world((c) => created(c));
+      w.settings.enabled = false;
+      const q = w.make();
+      await q.scan(codeN(1));
+      await q.idle();
+      expect(await q.archivist()).toEqual({
+        scanFillExamples: { lowest: null, last: null },
+        scanNoSlots: false,
+        scanBacklog: 0,
+      });
+    });
+
+    it("gives the slot that each fill policy would give next", async () => {
+      const { q } = await filled();
+      expect((await q.archivist()).scanFillExamples).toEqual({ lowest: "B200", last: "B200" });
+      // A hole at the start: lowest fills it, last goes on after the highest.
+      const first = q.queue()[0]!;
+      await q.setLocation(first.id, "");
+      const a = await q.archivist();
+      expect(a.scanFillExamples).toEqual({ lowest: "B100", last: "B200" });
+      expect(a.scanNoSlots).toBe(false);
+      // Asking changes nothing: the next scan gets what the example said.
+      await q.scan(codeN(9), add);
+      await q.idle();
+      expect(q.queue().at(-1)?.slot).toBe("B200");
+    });
+
+    it("says that there is no free slot, or no layout", async () => {
+      const w = world((c) => created(c));
+      // One box of one slot with no number: the layout cannot start a new box.
+      w.settings.layout =
+        '{"v":2,"groups":[{"primary":{"kind":"letters","from":"A","to":"A"},"capacity":1}]}';
+      const q = w.make();
+      expect((await q.archivist()).scanNoSlots).toBe(false);
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(await q.archivist()).toMatchObject({
+        scanFillExamples: { lowest: null, last: null },
+        scanNoSlots: true,
+      });
+      w.settings.layout = "";
+      expect((await q.archivist()).scanNoSlots).toBe(true);
+    });
+
+    it("counts the items that lack a slot, not the errors, and SCAN_ASSIGN fills them oldest first", async () => {
+      const w = world((c) => (c === codeN(3) ? { kind: "invalid", status: 404 } : created(c)));
+      const asked: string[] = [];
+      w.kfc.locate = each((_id, text) => {
+        asked.push(text);
+        return Promise.resolve("ok");
+      });
+      w.settings.enabled = false;
+      const q = w.make();
+      for (let i = 1; i <= 3; i++) {
+        await q.scan(codeN(i));
+      }
+      await q.idle();
+      // Off: no backlog, and assign refuses.
+      expect((await q.archivist()).scanBacklog).toBe(0);
+      expect(await q.assign()).toEqual({ ok: false, error: "Archivist is off" });
+      w.settings.enabled = true;
+      expect((await q.archivist()).scanBacklog).toBe(2);
+      expect(await q.assign()).toEqual({ ok: true, assigned: 2 });
+      await q.idle();
+      expect(q.queue().map((i) => i.slot)).toEqual(["B100", "B101", null]);
+      expect(q.allCopies().filter((c) => c.slot !== null)).toHaveLength(2);
+      expect(asked).toEqual(["B100", "B101"]);
+      expect(
+        q
+          .queue()
+          .slice(0, 2)
+          .map((i) => i.status),
+      ).toEqual(["owned", "owned"]);
+      expect((await q.archivist()).scanBacklog).toBe(0);
+      expect(await q.assign()).toEqual({ ok: true, assigned: 0 });
+    });
+  });
+});
+
+describe("the bridge of the Archivist", () => {
+  it("ignores the old options, maps refile to a new slot for that scan, and answers SCAN_ASSIGN", async () => {
+    const { desktopEngine, parseOpts } = await import("../src/engine/scan.ts");
+    expect(parseOpts(undefined)).toEqual({});
+    expect(parseOpts({ mode: "add", fileAway: false, reservedBox: "B3" })).toEqual({});
+    expect(parseOpts({ mode: "refile", fileAway: false })).toEqual({ mode: "refile" });
+    expect(() => parseOpts({ mode: "bad" })).toThrow("bad request");
+    const w = world((c) => created(c));
+    w.settings.enabled = false;
+    // The queue reads the settings of the world: the engine writes to the same object.
+    const e = desktopEngine(w.make(), {
+      get: () => Promise.resolve({ ...w.settings }),
+      set: (s) => {
+        Object.assign(w.settings, s);
+        return Promise.resolve();
+      },
+    });
+    // Off: an old page that says fileAway: true still gets no slot.
+    await e.scan(codeN(1), { mode: "add", fileAway: true });
+    await e.scan(codeN(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await e.queue()).map((i) => i.slot)).toEqual([null, null]);
+    expect(await e.archivist()).toMatchObject({ scanBacklog: 0 });
+    expect(await e.assign()).toEqual({ ok: false, error: "Archivist is off" });
+    await e.scanSettings({ enabled: true });
+    expect((await e.archivist()).scanBacklog).toBe(2);
+    expect(await e.assign()).toEqual({ ok: true, assigned: 2 });
+    expect((await e.queue()).map((i) => i.slot)).toEqual(["B100", "B101"]);
   });
 });

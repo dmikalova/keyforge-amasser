@@ -9,6 +9,7 @@
  * deck is registered. kf.c gets the hash of a code, never the code.
  */
 import { AuthError, HttpError } from "../http.ts";
+import { normalizeScanSettings, type ScanSettings } from "./settings.ts";
 import { MvPacer, mvPace } from "../mvpace.ts";
 import { locKey } from "../sites/kfc.ts";
 import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
@@ -41,7 +42,7 @@ export type ItemStatus =
   | "waiting";
 
 /** The stage of a new deck, for the page. It never holds a code. */
-export type Stage = "registered" | "labelled" | "waiting" | "done";
+export type Stage = "registered" | "labelled" | "importing" | "done";
 
 /** ScanItem is what a page sees. It never holds the code. */
 export interface ScanItem {
@@ -64,12 +65,30 @@ export interface ScanItem {
   scannedAt: number;
 }
 
+/**
+ * The options that an old page sends with a scan. They are ignored, except that "refile" makes
+ * this one scan take a new slot; the Archivist settings decide the rest.
+ */
 export interface ScanOpts {
-  /** add keeps an existing slot, refile frees it and takes a new one. */
-  mode: "add" | "refile";
-  /** File away: with false the scan files nothing and leaves the locations alone. */
-  fileAway: boolean;
+  mode?: "add" | "refile";
+  fileAway?: boolean;
   reservedBox?: string;
+}
+
+/** What one scan does, from the settings: add keeps a slot, refile takes a new one. */
+interface Opts {
+  mode: "add" | "refile";
+  fileAway: boolean;
+}
+
+/** What the page shows about the Archivist (the state of GET_STATE). */
+export interface ArchivistInfo {
+  /** The slot that each fill policy would give next, or null when none. */
+  scanFillExamples: { lowest: string | null; last: string | null };
+  /** The Archivist is on and the layout has no free slot at all, or there is no layout. */
+  scanNoSlots: boolean;
+  /** The items that lack a slot and that SCAN_ASSIGN would fill. */
+  scanBacklog: number;
 }
 
 export interface QueueStatus {
@@ -85,11 +104,7 @@ export interface QueueStatus {
   dismissable: number;
 }
 
-/** The options of the layout. They go in the settings that sync in task 7. */
-export interface ScanSettings {
-  layout: string;
-  fillGaps: boolean;
-}
+export type { ScanSettings };
 
 export interface HistoryRow {
   at: number;
@@ -175,14 +190,14 @@ interface Entry {
   code: string | null;
   deckId: string | null;
   clone: boolean;
-  opts: ScanOpts;
+  opts: Opts;
   tries: number;
   /** False while the scan waits for its copy and slot: a stored scan that the loop must not start. */
   placed?: boolean;
   /** MV took the code (a 409 without a deck ID): a retry must not register again. */
   registered?: boolean;
   /** A new deck that waits for Decks to load it: the polls so far and the time of the next. */
-  wait?: { tries: number; at: number };
+  wait?: { tries: number; at: number; since?: number };
   /** The wait for Decks ended without the deck: Retry waits again. */
   waited?: boolean;
   /** The public route was asked for the name of this scan already: once is enough. */
@@ -193,8 +208,15 @@ interface Entry {
   minePending?: string;
 }
 
-/** The polls for a deck that Decks loads: 10 s, doubled up to 5 min, at most 12 polls (about 35 min). */
-export const decksWait = { base: 10_000, max: 300_000, tries: 12 } as const;
+/**
+ * The polls for the oldest deck that Decks loads: 5 s, then x1.3 each poll up to 60 s, at most 27
+ * polls (about 20 minutes).
+ */
+export const decksWait = { base: 5_000, factor: 1.3, max: 60_000, tries: 27 } as const;
+
+/** A deck that waits for Decks: a claimed deck keeps its status while it waits. */
+const isWaiting = (x: { wait?: unknown; item: { status: ItemStatus } }): boolean =>
+  x.wait !== undefined && (x.item.status === "waiting" || x.item.status === "claimed");
 
 interface State {
   seq: number;
@@ -492,11 +514,7 @@ export class ScanQueue {
     if (fresh) {
       this.halted = false;
     }
-    if (
-      this.halted ||
-      this.waiter !== null ||
-      !this.entries.some((x) => x.wait !== undefined && x.item.status === "waiting")
-    ) {
+    if (this.halted || this.waiter !== null || !this.entries.some((x) => isWaiting(x))) {
       return;
     }
     this.waiter = this.pollDecks()
@@ -508,37 +526,49 @@ export class ScanQueue {
       });
   }
 
+  /** The decks that wait for Decks, the oldest first: kf.c loads its queue in that order. */
+  private waitingList(): Entry[] {
+    return this.entries
+      .filter((x) => isWaiting(x))
+      .sort((p, q) => (p.wait?.since ?? 0) - (q.wait?.since ?? 0));
+  }
+
+  /** StartWait puts a registered and labelled deck in the line for kf.c to load it. */
+  private startWait(e: Entry): void {
+    const now = this.d.now();
+    e.wait = { tries: 0, at: now + decksWait.base, since: now };
+    if (e.item.status !== "claimed") {
+      e.item.status = "waiting";
+    }
+    e.item.stage = "importing";
+    delete e.waited;
+  }
+
+  /**
+   * The waiting loop asks for ONE deck at a time, the oldest that waits: kf.c loads the decks it
+   * was told about in order, so the older deck is done first. The first poll is 5 s after the
+   * deck was accepted, then the wait grows by a factor of 1.3 up to 60 s; about 20 minutes in all.
+   * When the oldest is done (or gave up) the next one is asked at once, with a new backoff.
+   */
   private async pollDecks(): Promise<void> {
     let limited = 0;
-    this.round = 0;
     for (;;) {
       const gen = this.gen;
-      const waiting = this.entries.filter(
-        (x) => x.wait !== undefined && x.item.status === "waiting",
-      );
-      if (waiting.length === 0) {
+      const head = this.waitingList()[0];
+      if (head?.wait === undefined) {
         return;
       }
-      // Wait for the earliest poll, and for the end of a rate limit.
-      const at = Math.max(
-        Math.min(...waiting.map((x) => x.wait?.at ?? 0)),
-        this.state.decksPause ?? 0,
-      );
+      // Wait for the poll of the oldest, and for the end of a rate limit.
+      const at = Math.max(head.wait.at, this.state.decksPause ?? 0);
       const gap = at - this.d.now();
       if (gap > 0) {
         await this.d.sleep(gap);
       }
-      if (gen !== this.gen) {
+      if (gen !== this.gen || !isWaiting(head)) {
         continue;
       }
-      // One shared timer: each tick asks for ALL the waiting decks (200 a request). Scans that come
-      // one by one would otherwise poll alone, and the site limits the requests of an IP.
-      const due = waiting.filter((x) => this.entries.includes(x) && x.item.status === "waiting");
-      if (due.length === 0) {
-        continue;
-      }
-      const limit = await this.pollBatch(due);
-      this.schedule();
+      const limit = await this.pollHead(head);
+      this.schedule(head);
       if (limit === null) {
         limited = 0;
       } else if (++limited >= 6) {
@@ -556,25 +586,26 @@ export class ScanQueue {
     }
   }
 
-  // The next tick of the shared timer: 10 s, doubled for each tick of the loop, up to 5 min. The
-  // loop starts again at 10 s when it has nothing to wait for. A deck that comes later waits for the
-  // next tick, and still gets its 12 polls.
-  private schedule(): void {
-    const still = this.entries.filter((x) => x.wait !== undefined && x.item.status === "waiting");
-    this.round++;
-    this.nextPoll = this.d.now() + Math.min(decksWait.base * 2 ** (this.round - 1), decksWait.max);
-    for (const x of still) {
-      (x.wait as { at: number }).at = this.nextPoll;
+  // After a poll: the oldest waits longer (5 s, then x1.3 up to 60 s); when it is done, the next
+  // deck is the oldest and is asked at once.
+  private schedule(head: Entry): void {
+    if (head.wait !== undefined && isWaiting(head)) {
+      head.wait.at =
+        this.d.now() +
+        Math.round(Math.min(decksWait.base * decksWait.factor ** head.wait.tries, decksWait.max));
+      return;
+    }
+    const next = this.waitingList()[0];
+    if (next?.wait !== undefined) {
+      next.wait.tries = 0;
+      next.wait.at = this.d.now();
     }
   }
 
-  /** The time of the next tick of the shared timer: a new deck waits for it, so that it joins a batch. */
-  private nextPoll = 0;
-  private round = 0;
-
-  // One batch for the due decks. It returns null, or the wait of a 429 (0 when it has no Retry-After).
-  private async pollBatch(due: Entry[]): Promise<number | null> {
+  // One request for the oldest deck. It returns null, or the wait of a 429 (0 when it has no Retry-After).
+  private async pollHead(head: Entry): Promise<number | null> {
     const gen = this.gen;
+    const due = [head];
     const rows: { e: Entry; deckId: string; slot: string }[] = [];
     const settle: {
       e: Entry;
@@ -582,8 +613,9 @@ export class ScanQueue {
       /** The text that was sent: a text that changed since is not settled. */
       sent?: string | null;
     }[] = [];
-    // A claimed deck that kf.c was not told about: mark it first (one request for the batch).
-    const pend = due.filter((x) => x.minePending !== undefined);
+    // A claimed deck that kf.c was not told about is marked first, all of them in one request
+    // (the mark is what puts a deck in the line of kf.c).
+    const pend = this.waitingList().filter((x) => x.minePending !== undefined);
     const unmarked = new Set<Entry>();
     if (pend.length > 0) {
       const ids = [...new Set(pend.map((x) => x.minePending as string))];
@@ -639,7 +671,7 @@ export class ScanQueue {
     }
     for (const { e, result, sent } of settle) {
       const w = e.wait;
-      if (w === undefined || !this.entries.includes(e) || e.item.status !== "waiting") {
+      if (w === undefined || !this.entries.includes(e) || !isWaiting(e)) {
         continue;
       }
       // The person edited the location while the poll was on its way: the next poll sends the new one.
@@ -650,7 +682,10 @@ export class ScanQueue {
         delete e.wait;
         e.item.status = e.claimed === true ? "claimed" : "owned";
         e.item.stage = "done";
-        e.item.message = e.claimed === true ? "Claimed by another user" : "";
+        // A claimed deck keeps the message of its first scan.
+        if (e.claimed !== true) {
+          e.item.message = "";
+        }
       } else if (result === "invalid") {
         delete e.wait;
         e.item.status = "error";
@@ -659,7 +694,7 @@ export class ScanQueue {
       } else if (++w.tries >= decksWait.tries) {
         delete e.wait;
         e.item.status = "error";
-        e.item.stage = "waiting";
+        e.item.stage = "importing";
         e.item.message =
           "Decks has not loaded this deck, or this account cannot claim it. Retry later";
         e.waited = true;
@@ -730,8 +765,14 @@ export class ScanQueue {
    * (also when MV or kf.c is not there), and queues the registration. The
    * item says "queued" until MV answers.
    */
-  async scan(text: string, opts: ScanOpts): Promise<ScanItem> {
+  async scan(text: string, legacy?: ScanOpts): Promise<ScanItem> {
     await this.load();
+    // The settings decide; a failed read of them fails later, in the pick, like before.
+    const cfg = await this.d.settings().then(normalizeScanSettings, () => null);
+    const opts: Opts = {
+      fileAway: cfg === null ? true : cfg.enabled,
+      mode: legacy?.mode === "refile" || cfg?.rescan === "assign" ? "refile" : "add",
+    };
     this.autoSync();
     // The scans that could not be placed before get another try.
     await this.placeWaiting();
@@ -841,7 +882,7 @@ export class ScanQueue {
   private async bump(
     e: Entry,
     code: string | null,
-    opts: ScanOpts,
+    opts: Opts,
     hash: string | null,
   ): Promise<ScanItem> {
     this.entries = this.entries.filter((x) => x !== e);
@@ -933,8 +974,8 @@ export class ScanQueue {
     }
     e.item.name = deckName(copy.name) ?? e.item.name;
     if (copy.slot !== null && (e.opts.mode === "add" || !e.opts.fileAway)) {
+      // The row shows the slot already: no message.
       e.item.slot = copy.slot;
-      e.item.message = `Already filed at ${copy.slot}`;
       return;
     }
     if (!e.opts.fileAway) {
@@ -981,7 +1022,7 @@ export class ScanQueue {
   }
 
   private async pick(e: Entry, copy: Copy): Promise<string | null> {
-    const s = await this.d.settings();
+    const s = normalizeScanSettings(await this.d.settings());
     // A blank layout turns the filing off: no slot, no error.
     if (s.layout.trim() === "") {
       return null;
@@ -991,21 +1032,54 @@ export class ScanQueue {
       e.item.message = `Fix the box layout: ${layout.errors[0]?.message ?? ""}`.slice(0, 200);
       return null;
     }
+    const state = await this.slotState(s, layout.boxes, copy);
+    // The server serves the texts but none could be read yet: a blind pick could give a slot that
+    // an imported text holds. The deck stays unfiled.
+    if (state === unreadable) {
+      e.item.message = "Could not read your locations from keyforge.cards, try again";
+      return null;
+    }
+    const pick: Pick = nextSlot(
+      layout.boxes,
+      {
+        used: state.used,
+        last: this.state.lastSlot,
+        ...(state.taken === null ? {} : { taken: state.taken }),
+      },
+      s.fill === "lowest" ? "fillGaps" : "append",
+    );
+    if ("error" in pick) {
+      e.item.message = pick.error;
+      return null;
+    }
+    this.state.lastSlot = pick.slot;
+    if (pick.newBox) {
+      this.state.banner = `Started new box ${pick.box.id}`;
+    }
+    return pick.slot;
+  }
+
+  /**
+   * SlotState is what the layout uses now: the used slots (copies, the texts of kf.c) and the
+   * taken ranges. A copy that is given frees its slot for kf.c but not for the pick (a refile
+   * must not get the same slot back). No side effect.
+   */
+  private async slotState(
+    s: ScanSettings,
+    boxes: Box[],
+    copy: Copy | null,
+  ): Promise<{ used: Set<string>; taken: Taken | null } | typeof unreadable> {
     // A refile frees the slot that the copy had: kf.c moves it on the next write.
-    if (copy.slot !== null) {
+    if (copy !== null && copy.slot !== null) {
       this.takenStale = true;
     }
     // Every await is above this line: the used set and the pick see one state.
     const source = await this.takenRanges();
-    // The server serves the texts but none could be read yet: a blind pick could give a slot that
-    // an imported text holds. The deck stays unfiled.
     if (source === unreadable) {
-      e.item.message = "Could not read your locations from keyforge.cards, try again";
-      return null;
+      return unreadable;
     }
     const taken = source === null || isTexts(source) ? null : source;
     const used = new Set<string>();
-    const boxes: Box[] = layout.boxes;
     // A slot that a person typed ("c1 24") is the slot "C124".
     const addUsed = (slot: string): void => {
       used.add(slot);
@@ -1020,7 +1094,7 @@ export class ScanQueue {
       }
     }
     // Refile must not give the same slot back.
-    if (copy.slot !== null) {
+    if (copy !== null && copy.slot !== null) {
       addUsed(copy.slot);
     }
     // The texts of kf.c are the taken slots: a text that the layout can split is in use (clones
@@ -1042,23 +1116,138 @@ export class ScanQueue {
         used.add(slot);
       }
     }
-    const reserved = e.opts.reservedBox ?? "";
-    const pick: Pick = nextSlot(
-      boxes,
-      { used, last: this.state.lastSlot, ...(taken === null ? {} : { taken }) },
-      reserved !== "" ? { reserved } : s.fillGaps ? "fillGaps" : "append",
+    return { used, taken };
+  }
+
+  /** True for an item that SCAN_ASSIGN would fill: no slot, a deck that is known or pending. */
+  private lacksSlot(e: Entry): boolean {
+    const st = e.item.status;
+    if (e.item.slot !== null || st === "error" || st === "invalid") {
+      return false;
+    }
+    return (
+      e.clone || e.item.deckId !== null || st === "queued" || st === "working" || st === "waiting"
     );
-    if ("error" in pick) {
-      e.item.message = pick.error;
-      return null;
+  }
+
+  /**
+   * Archivist tells the page what the fill policies would give next (from the layout and the
+   * taken slots), whether the layout has no free slot, and how many items lack a slot. Off: no
+   * example, no "no slots", no backlog. It changes nothing.
+   */
+  async archivist(): Promise<ArchivistInfo> {
+    await this.load();
+    const none: ArchivistInfo = {
+      scanFillExamples: { lowest: null, last: null },
+      scanNoSlots: false,
+      scanBacklog: 0,
+    };
+    let s: ScanSettings;
+    try {
+      s = normalizeScanSettings(await this.d.settings());
+    } catch {
+      return none;
     }
-    if (reserved === "") {
-      this.state.lastSlot = pick.slot;
+    if (!s.enabled) {
+      return none;
     }
-    if (pick.newBox) {
-      this.state.banner = `Started new box ${pick.box.id}`;
+    const scanBacklog = this.entries.filter((e) => this.lacksSlot(e)).length;
+    const layout = s.layout.trim() === "" ? null : parseLayout(s.layout);
+    if (layout === null || layout.boxes === undefined) {
+      return { ...none, scanNoSlots: true, scanBacklog };
     }
-    return pick.slot;
+    let state;
+    try {
+      state = await this.slotState(s, layout.boxes, null);
+    } catch {
+      return { ...none, scanBacklog };
+    }
+    if (state === unreadable) {
+      return { ...none, scanBacklog };
+    }
+    const next = (mode: "fillGaps" | "append"): string | null => {
+      const p = nextSlot(
+        layout.boxes as Box[],
+        {
+          used: new Set(state.used),
+          last: this.state.lastSlot,
+          ...(state.taken === null ? {} : { taken: state.taken }),
+        },
+        mode,
+      );
+      return "error" in p ? null : p.slot;
+    };
+    const lowest = next("fillGaps");
+    return {
+      scanFillExamples: { lowest, last: next("append") },
+      scanNoSlots: lowest === null,
+      scanBacklog,
+    };
+  }
+
+  /**
+   * Assign gives a slot now to the items that lack one, oldest first, under the same lock as a
+   * scan. The Archivist must be on. A deck that is registered and marked gets its text written by
+   * the waiting loop, like an edited location.
+   */
+  async assign(): Promise<{ ok: true; assigned: number } | { ok: false; error: string }> {
+    await this.load();
+    let s: ScanSettings;
+    try {
+      s = normalizeScanSettings(await this.d.settings());
+    } catch {
+      return { ok: false, error: "Could not read the settings. Try again" };
+    }
+    if (!s.enabled) {
+      return { ok: false, error: "Archivist is off" };
+    }
+    let assigned = 0;
+    for (const e of [...this.entries]) {
+      if (!this.lacksSlot(e)) {
+        continue;
+      }
+      try {
+        await this.exclusive(async () => {
+          const copy = this.copies.get(e.copyId);
+          if (
+            !this.entries.includes(e) ||
+            copy === undefined ||
+            copy.slot !== null ||
+            e.placed === false ||
+            this.placing.has(e)
+          ) {
+            return;
+          }
+          e.opts = { ...e.opts, fileAway: true };
+          this.hold(copy.copyId);
+          try {
+            await this.fill(e, copy, copy.hash, this.gen);
+          } finally {
+            this.release(copy.copyId);
+          }
+          if (copy.slot === null) {
+            return;
+          }
+          assigned++;
+          const st = e.item.status;
+          if (
+            e.code === null &&
+            !copy.clone &&
+            e.item.deckId !== null &&
+            (st === "owned" || st === "filed" || (st === "claimed" && e.wait === undefined))
+          ) {
+            // The deck is in the collection of kf.c: the waiting loop writes its text.
+            this.startWait(e);
+          }
+        });
+      } catch {
+        // The slot of this item is not given; the others go on.
+      }
+    }
+    this.prune();
+    await this.save();
+    this.kickWait();
+    return { ok: true, assigned };
   }
 
   /** The canonical slot of each copy slot for the last layout: one split for each slot and layout. */
@@ -1218,11 +1407,7 @@ export class ScanQueue {
             }
             if (result === "unknown" || result === "error") {
               // Decks has not loaded the deck, or kf.c did not answer: the waiting loop writes it.
-              e.item.status = "waiting";
-              e.item.stage = "labelled";
-              e.item.message = "Waiting for Decks to load this deck";
-              e.wait = { tries: 0, at: Math.max(this.d.now(), this.nextPoll) };
-              delete e.waited;
+              this.startWait(e);
             }
           }
           await this.push(copy);
@@ -1255,11 +1440,7 @@ export class ScanQueue {
     e.item.message = "";
     e.tries = 0;
     if (e.waited === true && e.code === null) {
-      delete e.waited;
-      e.wait = { tries: 0, at: this.d.now() };
-      e.item.status = "waiting";
-      e.item.stage = "waiting";
-      e.item.message = "Waiting for Decks to load this deck";
+      this.startWait(e);
     } else {
       e.item.status = "queued";
     }
@@ -1280,7 +1461,7 @@ export class ScanQueue {
 
   // A scan that waits for MV, or that MV works on, stays in the list.
   private dismissable(e: Entry): boolean {
-    return e.item.status !== "queued" && e.item.status !== "working" && e.item.status !== "waiting";
+    return e.item.status !== "queued" && e.item.status !== "working" && !isWaiting(e);
   }
 
   /**
@@ -1298,7 +1479,7 @@ export class ScanQueue {
   async dismiss(id: string): Promise<void> {
     await this.load();
     this.entries = this.entries.filter(
-      (e) => e.item.id !== id || e.item.status === "working" || e.item.status === "waiting",
+      (e) => e.item.id !== id || e.item.status === "working" || isWaiting(e),
     );
     await this.save();
   }
@@ -1306,7 +1487,7 @@ export class ScanQueue {
   // Prune drops the oldest finished entries, so that the storage does not grow.
   private prune(): void {
     let done = this.entries.filter(
-      (e) => e.code === null && e.item.status !== "queued" && e.item.status !== "waiting",
+      (e) => e.code === null && e.item.status !== "queued" && !isWaiting(e),
     ).length;
     this.entries = this.entries.filter((e) => {
       const finished =
@@ -1815,13 +1996,8 @@ export class ScanQueue {
     // A deck that is new to kf.c is done when Decks has loaded it and has its Location text.
     const label = this.copies.get(e.copyId)?.slot ?? null;
     if ((fresh && mine && label !== null && e.opts.fileAway) || pending) {
-      e.item.status = "waiting";
-      e.item.stage = label !== null ? "labelled" : "registered";
-      e.wait = { tries: 0, at: Math.max(this.d.now(), this.nextPoll) };
-      message =
-        status === "claimed"
-          ? "Claimed by another user. Waiting for Decks to load this deck"
-          : "Waiting for Decks to load this deck";
+      this.startWait(e);
+      e.item.status = status === "claimed" ? "claimed" : "waiting";
     }
     // Set after the mark: a scan that stopped on a failure of kf.c is not "claimed" yet.
     if (status === "claimed") {
@@ -1874,7 +2050,6 @@ export class ScanQueue {
       other.dirty = true;
       await this.drop(copy, other);
       e.item.slot = other.slot;
-      e.item.message = `Already filed at ${other.slot ?? ""}`;
       return other;
     }
     copy.hash ??= other.hash;

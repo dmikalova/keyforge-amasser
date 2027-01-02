@@ -2,7 +2,8 @@
  * The scan requests of the bridge. The page sends text, so every field is
  * checked here. No answer holds a token or a deck code.
  */
-import type { ScanQueue, ScanOpts, ScanSettings } from "../scan/queue.ts";
+import type { ScanQueue, ScanOpts } from "../scan/queue.ts";
+import { parseScanSettings, type ScanSettings } from "../scan/settings.ts";
 import type { ScanAccountReader } from "../scan/account.ts";
 import type { ScanEngine, UnlinkedClone } from "./api.ts";
 
@@ -24,24 +25,19 @@ const text = (v: unknown, max: number): string => {
   return v;
 };
 
-/** ParseOpts checks the options of a scan that came from a page. */
+/**
+ * ParseOpts reads the options that an old page sends with a scan. The Archivist settings decide
+ * now, so they are ignored; only "refile" is kept (this scan takes a new slot). A new page sends
+ * none. A value of a wrong type is a bad request.
+ */
 export const parseOpts = (v: unknown): ScanOpts => {
-  if (!isObj(v) || (v["mode"] !== "add" && v["mode"] !== "refile")) {
+  if (v === undefined || v === null) {
+    return {};
+  }
+  if (!isObj(v) || (v["mode"] !== undefined && v["mode"] !== "add" && v["mode"] !== "refile")) {
     throw new Error("bad request");
   }
-  const opts: ScanOpts = { mode: v["mode"], fileAway: v["fileAway"] === true };
-  if (v["reservedBox"] !== undefined) {
-    opts.reservedBox = text(v["reservedBox"], 16);
-  }
-  return opts;
-};
-
-/** ParseScanSettings checks the layout text and the fill option. */
-export const parseScanSettings = (v: unknown): ScanSettings => {
-  if (!isObj(v)) {
-    throw new Error("bad request");
-  }
-  return { layout: text(v["layout"], 20_000), fillGaps: v["fillGaps"] === true };
+  return v["mode"] === "refile" ? { mode: "refile" } : {};
 };
 
 /** DesktopEngine is the ScanEngine of the extension: the queue plus the stored settings. */
@@ -104,9 +100,11 @@ export const desktopEngine = (
   },
   scanSettings: async (next) => {
     if (next !== undefined) {
-      await settings.set(parseScanSettings(next));
+      await settings.set(parseScanSettings(next, await settings.get()));
     }
     return settings.get();
   },
+  assign: () => q.assign(),
+  archivist: () => q.archivist(),
   onChange: (cb) => q.onChange((s) => cb({ ...s, ...account.peek() })),
 });
