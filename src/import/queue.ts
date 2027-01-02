@@ -676,7 +676,8 @@ export class ImportQueue {
     };
     // What kf.c holds: one read for the job. A copy that exists stays as it is (its history and
     // name are not replaced), and a deck that has a main copy with another ID (a deck: copy) gets
-    // no second one: kf.c would write the text of both ("A105, Shelf 3") over the imported text.
+    // no second one, slotted or not: kf.c would write the text of both ("A105, Shelf 3") over the
+    // imported text, and a copy without a slot gets one when it is filed later.
     if (this.held === null) {
       if (!(await this.gap(job))) {
         return false;
@@ -703,7 +704,7 @@ export class ImportQueue {
     const others = this.held.byDeck.get(id) ?? [];
     if (
       this.held.byId.has(copy.copyId) ||
-      (!clone && others.some((c) => !c.clone && c.copyId !== copy.copyId && (c.slot ?? "") !== ""))
+      (!clone && others.some((c) => !c.clone && c.copyId !== copy.copyId))
     ) {
       return done("held");
     }

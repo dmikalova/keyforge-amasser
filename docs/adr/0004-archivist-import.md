@@ -86,7 +86,7 @@ no copy.
   lost sign-in still stops the job.
 - The job reads the copies of kf.c once. A row gets no copy when the same hash
   is a copy already (its history and name stay), or when the deck has a main
-  copy with a slot under another ID (a `deck:` copy): a second main copy makes
+  main copy under another ID (a `deck:` copy, slotted or not): a second main copy makes
   kf.c write both slots as the text ("A105, Shelf 3") over the imported one. A
   clone whose hash is a copy is skipped and listed. A clone of a deck that has
   other clone copies still gets its copy; kf.c gives it a free ordinal.

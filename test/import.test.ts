@@ -1097,11 +1097,21 @@ describe("the Archivist import", () => {
       expect(q.status()).toMatchObject({ state: "done", applied: 1, message: "" });
     });
 
-    it("still stores the copy when the deck has a copy without a slot, or only a clone", async () => {
+    it("stores no copy for a deck with a main copy that has no slot either: it may be filed later", async () => {
+      const { make, w } = world();
+      w.known.add(uid(1));
+      w.held.push(heldCopy({ slot: null }));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1), code: codeA, label: "Shelf", pos: "3" })), "space");
+      await q.idle();
+      expect(w.copyCalls).toEqual([]);
+      expect(w.texts.get(locKey(uid(1)))).toBe("Shelf 3");
+    });
+
+    it("still stores the copy when the deck has only a clone copy", async () => {
       const { make, w } = world();
       w.known.add(uid(1));
       w.known.add(uid(2));
-      w.held.push(heldCopy({ slot: null }));
       w.held.push(
         heldCopy({ copyId: "x".repeat(64), deckId: uid(2), clone: true, status: "clone" }),
       );
@@ -1111,7 +1121,7 @@ describe("the Archivist import", () => {
         "space",
       );
       await q.idle();
-      expect(w.copyCalls).toHaveLength(2);
+      expect(new Set(w.copyCalls.map((c) => c.deckId))).toEqual(new Set([uid(1), uid(2)]));
     });
 
     it("skips a clone whose copy exists, and reads the copies once for the job", async () => {
