@@ -131,18 +131,22 @@ The text format stays readable: Amasser converts it to the structured form.
 
 ### Slot names
 
-A slot is `prefix + primary + secondary + position + suffix`.
+A slot is `prefix + primary + sep + secondary + position + suffix`.
 
 - `prefix` and `suffix` are optional, 0 to 8 characters of `A-Z 0-9 . _ -`.
 - `primary` is an index that counts up: letters (`A`..`E`) or numbers
   (`1`..`9`), with an optional minimum width ("leading zeros").
 - `secondary` is an optional number index (`1`..`6`), with an optional
   minimum width. `A` and `1` make the box `A1`; `07` with width 2 makes `A07`.
+- `sep` (amendment 2027-01-02) is an optional separator between the primary and
+  the secondary index, 0 to 3 characters of `A-Z 0-9 . _ -`, empty by
+  default. `A`, `-`, `1` make the box `A-1`. It needs a secondary index. A layout
+  without `sep` is read as before.
 - `position` starts at 0, with leading zeros to the width of
   `capacity - 1` and at least 2 digits (the rule of the text format). Box
   `A1` with capacity 60 has the slots `A100` to `A159`. A box with capacity
   100 has `A200` to `A299`.
-- A box ID is `prefix + primary + secondary + suffix`: `A1`, `X-B3`.
+- A box ID is `prefix + primary + sep + secondary + suffix`: `A1`, `X-B3`, `A-2`.
   A slot of the box is its ID with the position before the suffix.
 - A box is one primary and one secondary of a group. A group makes every
   primary with every secondary (`A..B` with `1..2` makes A1, A2, B1, B2).
@@ -161,6 +165,7 @@ can read an old one.
       "prefix": "",
       "primary": { "kind": "letters", "from": "A", "to": "A" },
       "secondary": { "from": 1, "to": 2, "leadingZeros": 0 },
+      "sep": "",
       "suffix": "",
       "capacity": 100,
       "perBox": { "A1": 60 },
@@ -173,9 +178,12 @@ can read an old one.
 
 - `primary`: `{kind: "letters", from, to}` (1 to 8 capital letters, the same
   length on both ends; `A`..`E`, `AA`..`AZ`) or
-  `{kind: "numbers", from, to, leadingZeros?}`.
+  `{kind: "numbers", from, to, leadingZeros?}`. The `kind` may be left out when
+  `from` and `to` say it: two strings are letters, two numbers are numbers.
 - `secondary`: optional `{from, to, leadingZeros?}`. `leadingZeros` is the
   minimum width, 0 or missing for none.
+- `sep`: optional string, 0 to 3 of `A-Z 0-9 . _ -`, between primary and secondary.
+  Box IDs in `perBox` and `blocked` include it (`A-1`).
 - `capacity`: the decks of a box, 1 to 10 000.
 - `perBox`: optional `{boxId: capacity}`. The capacity of one box differs
   from the group (sleeved decks take more room).

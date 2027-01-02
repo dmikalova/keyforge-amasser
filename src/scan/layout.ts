@@ -4,9 +4,11 @@
  * A layout is a list of groups. A group makes boxes from a primary index
  * (letters or numbers) and an optional secondary index (numbers). A slot is
  *
- *     prefix + primary + secondary + position + suffix
+ *     prefix + primary + sep + secondary + position + suffix
  *
- * The position starts at 0 and has the width of capacity - 1, at least 2
+ * `sep` is an optional separator (0 to 3 characters) between the primary and
+ * the secondary index; it is used only by a group that has a secondary. The
+ * position starts at 0 and has the width of capacity - 1, at least 2
  * digits. The layout is stored as JSON (`LayoutSpec`, `v: 2`). The old text
  * format (one line for a box or a range of boxes, a capacity, and a flag)
  * still reads, and `textToLayout` converts it:
@@ -18,6 +20,7 @@
 
 /** A letter index: "A".."E", or "AA".."AZ" (both ends have the same length). */
 export interface LetterRange {
+  /** Optional in the JSON: two strings of capital letters mean letters. */
   kind: "letters";
   from: string;
   to: string;
@@ -25,6 +28,7 @@ export interface LetterRange {
 
 /** A number index. `leadingZeros` is the least width: 2 makes "01". */
 export interface NumberRange {
+  /** Optional in the JSON: two whole numbers mean numbers. */
   kind: "numbers";
   from: number;
   to: number;
@@ -42,6 +46,8 @@ export interface Group {
   prefix?: string;
   primary: LetterRange | NumberRange;
   secondary?: SecondaryRange;
+  /** Between the primary and the secondary index, 0 to 3 of A-Z 0-9 . _ -. */
+  sep?: string;
   suffix?: string;
   /** The decks in a box, 1 to maxCapacity. */
   capacity: number;
@@ -66,9 +72,9 @@ export interface LayoutSpec {
 }
 
 export interface Box {
-  /** The box ID: prefix, primary, secondary and suffix, for example "B2". */
+  /** The box ID: prefix, primary, sep, secondary and suffix, for example "B2" or "A-2". */
   id: string;
-  /** The start of each slot (prefix, primary, secondary) and its end (suffix). */
+  /** The start of each slot (prefix, primary, sep, secondary) and its end (suffix). */
   head: string;
   tail: string;
   capacity: number;
@@ -80,6 +86,8 @@ export interface Box {
   group: number;
   prefix: string;
   suffix: string;
+  /** The separator between primary and secondary ("" if none, or no secondary). */
+  sep: string;
   primary: string;
   primaryNum: number | null;
   primaryPad: number;
@@ -111,6 +119,9 @@ export const maxEntries = 1000;
 
 /** The longest prefix and suffix. */
 export const maxAffix = 8;
+
+/** The longest separator between the primary and the secondary index. */
+export const maxSep = 3;
 
 const affixRe = /^[A-Z0-9._-]*$/;
 
@@ -176,10 +187,33 @@ const posOf = (b: Box, slot: string): number | null => {
 const headOf = (b: {
   prefix: string;
   primary: string;
+  sep: string;
   secondary: number | null;
   secondaryPad: number;
 }): string =>
-  `${b.prefix}${b.primary}${b.secondary === null ? "" : pad(b.secondary, b.secondaryPad)}`;
+  `${b.prefix}${b.primary}${b.secondary === null ? "" : `${b.sep}${pad(b.secondary, b.secondaryPad)}`}`;
+
+/**
+ * WithKind fills in the kind of the primary index when it is missing and
+ * obvious: two strings are letters, two numbers are numbers. Anything else
+ * is left for checkGroup to refuse.
+ */
+const withKind = (g: Group): Group => {
+  const p = (g as Partial<Group> | null)?.primary as
+    | { kind?: unknown; from?: unknown; to?: unknown }
+    | null
+    | undefined;
+  if (p === null || typeof p !== "object" || p.kind !== undefined) {
+    return g;
+  }
+  const kind =
+    typeof p.from === "string" && typeof p.to === "string"
+      ? "letters"
+      : typeof p.from === "number" && typeof p.to === "number"
+        ? "numbers"
+        : undefined;
+  return kind === undefined ? g : { ...g, primary: { ...g.primary, kind } as Group["primary"] };
+};
 
 /** Count returns the number of values of a primary index, or 0 if it is not valid. */
 const primaryCount = (p: Group["primary"]): number => {
@@ -198,6 +232,14 @@ const checkGroup = (g: unknown): string | null => {
     const v = o[k];
     if (v !== undefined && (typeof v !== "string" || v.length > maxAffix || !affixRe.test(v))) {
       return `the ${k} is up to ${maxAffix} of A-Z 0-9 . _ -`;
+    }
+  }
+  if (o.sep !== undefined) {
+    if (typeof o.sep !== "string" || o.sep.length > maxSep || !affixRe.test(o.sep)) {
+      return `the sep is up to ${maxSep} of A-Z 0-9 . _ -`;
+    }
+    if (o.sep !== "" && o.secondary === undefined) {
+      return "the sep goes between the primary and the secondary index: the group needs a secondary";
     }
   }
   // The JSON is untrusted: read the fields as unknown values.
@@ -223,7 +265,7 @@ const checkGroup = (g: unknown): string | null => {
       return "leadingZeros is a width from 0 to 6";
     }
   } else {
-    return 'the primary index is "letters" or "numbers"';
+    return 'the primary index is "letters" or "numbers" (or from and to, both letters or both numbers)';
   }
   const s = o.secondary;
   if (s !== undefined) {
@@ -247,6 +289,7 @@ const expand = (g: Group, index: number): Box[] => {
   const out: Box[] = [];
   const prefix = g.prefix ?? "";
   const suffix = g.suffix ?? "";
+  const sep = g.secondary === undefined ? "" : (g.sep ?? "");
   const p = g.primary;
   const n = primaryCount(p);
   for (let i = 0; i < n; i++) {
@@ -261,7 +304,7 @@ const expand = (g: Group, index: number): Box[] => {
     for (let sec = from; sec <= to; sec++) {
       const secondary = g.secondary === undefined ? null : sec;
       const secondaryPad = g.secondary?.leadingZeros ?? 0;
-      const head = headOf({ prefix, primary, secondary, secondaryPad });
+      const head = headOf({ prefix, primary, sep, secondary, secondaryPad });
       out.push({
         id: `${head}${suffix}`,
         head,
@@ -272,6 +315,7 @@ const expand = (g: Group, index: number): Box[] => {
         group: index,
         prefix,
         suffix,
+        sep,
         primary,
         primaryNum,
         primaryPad,
@@ -322,7 +366,10 @@ const collides = (a: Box, b: Box, work: { left: number }): boolean | null => {
  * Compile checks a layout and makes its boxes. An error names the group
  * (the line is the group number, from 1).
  */
-export const compile = (spec: LayoutSpec): Layout => {
+export const compile = (input: LayoutSpec): Layout => {
+  const spec: LayoutSpec = Array.isArray(input.groups)
+    ? { ...input, groups: input.groups.map(withKind) }
+    : input;
   const errors: LineError[] = [];
   const err = (line: number, message: string) => {
     if (!errors.some((e) => e.line === line)) {
@@ -662,7 +709,7 @@ class Order {
     this.base = this.auto[this.auto.length - 1] as Box;
     this.ids = new Set(layout.map((b) => b.id));
     const b = this.base;
-    this.lead = b.secondary !== null ? `${b.prefix}${b.primary}` : b.prefix;
+    this.lead = b.secondary !== null ? `${b.prefix}${b.primary}${b.sep}` : b.prefix;
     if (b.secondary === null && b.primaryNum === null) {
       this.top = null;
     } else {

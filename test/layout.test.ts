@@ -9,6 +9,7 @@ import {
   type Pick,
   slotOf,
   slots,
+  splitSlot,
   takenFromSlots,
   textToLayout,
 } from "../src/scan/layout.ts";
@@ -555,5 +556,178 @@ describe("review fixes", () => {
     expect(slot(nextSlot(b, filled([], null, taken), "append"))).toBe("A110");
     const clipped = new Map<string, [number, number][]>([["A1", [[50, 80]]]]);
     expect(slot(nextSlot(b, filled([], null, clipped), "append"))).toBe("A200");
+  });
+});
+
+describe("the separator between primary and secondary", () => {
+  const sepSpec = (sep?: string): LayoutSpec => ({
+    v: 2,
+    groups: [
+      {
+        prefix: "X",
+        primary: { kind: "letters", from: "A", to: "B" },
+        secondary: { from: 1, to: 2 },
+        ...(sep === undefined ? {} : { sep }),
+        suffix: "Z",
+        capacity: 100,
+      },
+    ],
+  });
+
+  it("puts sep between the primary and the secondary index", () => {
+    const b = boxesOf(sepSpec("-"));
+    expect(b.map((x) => x.id)).toEqual(["XA-1Z", "XA-2Z", "XB-1Z", "XB-2Z"]);
+    expect(slotOf(b[1] as Box, 7)).toBe("XA-207Z");
+    expect(b[0]?.head).toBe("XA-1");
+  });
+
+  it("reads a layout without sep as before", () => {
+    const b = boxesOf(sepSpec());
+    expect(b.map((x) => x.id)).toEqual(["XA1Z", "XA2Z", "XB1Z", "XB2Z"]);
+    expect(boxesOf(sepSpec("")).map((x) => x.id)).toEqual(b.map((x) => x.id));
+    expect(slotOf(b[0] as Box, 0)).toBe("XA100Z");
+  });
+
+  it("takes a separator of 0 to 3 of A-Z 0-9 . _ -", () => {
+    expect(errorsOf(sepSpec("._-"))).toEqual([]);
+    expect(errorsOf(sepSpec("AB1"))).toEqual([]);
+    for (const bad of ["abcd", "a", "/", " ", "A B", "....", 1]) {
+      expect(errorsOf(sepSpec(bad as string)).map((e) => e.line)).toEqual([1]);
+    }
+  });
+
+  it("refuses a sep on a group without a secondary index", () => {
+    const e = errorsOf({
+      v: 2,
+      groups: [{ primary: { kind: "numbers", from: 1, to: 3 }, sep: "-", capacity: 10 }],
+    });
+    expect(e).toHaveLength(1);
+    expect(e[0]?.message).toContain("secondary");
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [{ primary: { kind: "numbers", from: 1, to: 3 }, sep: "", capacity: 10 }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("uses box IDs with sep in perBox and blocked", () => {
+    const spec = sepSpec("-");
+    (spec.groups[0] as { perBox?: Record<string, number> }).perBox = { "XA-1Z": 60 };
+    spec.blocked = [{ box: "XB-2Z", from: 0, to: 4 }];
+    const b = boxesOf(spec);
+    expect(b[0]?.capacity).toBe(60);
+    expect(nextSlot(b, filled(["XB-199Z"], "XB-199Z"), "append")).toMatchObject({
+      slot: "XB-205Z",
+    });
+    expect(errorsOf({ ...spec, blocked: [{ box: "XA1Z", from: 0, to: 1 }] })).toHaveLength(1);
+  });
+
+  it("finds collisions that the separator makes", () => {
+    // "A" + "-" + "1" + "00" equals the box "A-1" of a number-less group with prefix "A-".
+    const e = errorsOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 1 },
+          sep: "-",
+          capacity: 100,
+        },
+        { prefix: "A-", primary: { kind: "numbers", from: 1, to: 1 }, capacity: 100 },
+      ],
+    });
+    expect(e.map((x) => x.line)).toEqual([2]);
+    // Different separators do not collide.
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [
+          {
+            primary: { kind: "letters", from: "A", to: "A" },
+            secondary: { from: 1, to: 1 },
+            sep: "-",
+            capacity: 100,
+          },
+          {
+            primary: { kind: "letters", from: "A", to: "A" },
+            secondary: { from: 1, to: 1 },
+            sep: ".",
+            capacity: 100,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("makes a new box after the last one with the separator (E-7 after E-6)", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "E", to: "E" },
+          secondary: { from: 1, to: 6 },
+          sep: "-",
+          capacity: 100,
+        },
+      ],
+    });
+    const p = nextSlot(b, filled(["E-699"], "E-699"), "append");
+    expect(slot(p)).toBe("E-700");
+    expect("box" in p && p.box.id).toBe("E-7");
+    expect(splitSlot(b, "E-703")).toEqual({ box: "E-7", pos: 3 });
+    expect(splitSlot(b, "E703")).toBeNull();
+  });
+
+  it("stays fast at 1000 boxes with a separator", () => {
+    const groups = Array.from({ length: 200 }, (_, i) => ({
+      primary: { kind: "letters" as const, from: "A", to: "E" },
+      secondary: { from: 1, to: 1 },
+      sep: "-",
+      suffix: `${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`,
+      capacity: 10_000,
+    }));
+    const t = performance.now();
+    const l = parseLayout(JSON.stringify({ v: 2, groups }));
+    expect(performance.now() - t).toBeLessThan(200);
+    expect(l.errors).toBeUndefined();
+    expect(l.boxes).toHaveLength(1000);
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [
+          {
+            primary: { kind: "letters", from: "A", to: "Z" },
+            secondary: { from: 1, to: 50 },
+            sep: "-",
+            capacity: 10,
+          },
+        ],
+      })[0]?.message,
+    ).toContain("1000 boxes");
+  });
+});
+
+describe("a primary index without a kind", () => {
+  const one = (primary: unknown) =>
+    parseLayout(JSON.stringify({ v: 2, groups: [{ primary, capacity: 100 }] }));
+
+  it("takes letters from two strings and numbers from two numbers", () => {
+    expect(one({ from: "A", to: "C" }).boxes?.map((b) => b.id)).toEqual(["A", "B", "C"]);
+    const n = one({ from: 1, to: 3, leadingZeros: 2 });
+    expect(n.boxes?.map((b) => b.id)).toEqual(["01", "02", "03"]);
+    expect(n.spec?.groups[0]?.primary.kind).toBe("numbers");
+    expect(one({ from: "A", to: "C" }).spec?.groups[0]?.primary.kind).toBe("letters");
+  });
+
+  it("refuses a range that does not say what it is", () => {
+    for (const p of [{ from: "A", to: 3 }, { from: 1 }, {}, { kind: "roman", from: 1, to: 2 }]) {
+      expect(one(p).errors).toHaveLength(1);
+    }
+    expect(one({ kind: "letters", from: 1, to: 2 }).errors).toHaveLength(1);
+  });
+
+  it("keeps a kind that is given", () => {
+    expect(one({ kind: "letters", from: "A", to: "B" }).boxes).toHaveLength(2);
   });
 });
