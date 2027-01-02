@@ -458,3 +458,95 @@ describe("the status of the MV sync", () => {
     expect(JSON.stringify(st)).not.toContain("refresh");
   });
 });
+
+describe("the record walk at the end of the list", () => {
+  const list = async (total: number) => {
+    const ids = deckIds(total);
+    const s = await setup({ ids, casual: Object.fromEntries(ids.map((i) => [i, rec(1, 1)])) });
+    s.r.net.on("PUT", scores, (c) => ({
+      json: {
+        mode: "keep",
+        results: (c.body as { items: { deckId: string }[] }).items.map((i) => ({
+          deckId: i.deckId,
+          result: "same",
+        })),
+      },
+    }));
+    return s;
+  };
+  const pageOf = (c: { url: string }) => Number(new URL(c.url).searchParams.get("page"));
+  const listCalls = (r: ReturnType<typeof rig>) =>
+    r.net.calls.filter((c) => c.method === "GET" && /\/users\/v2\/u1\/decks\/\?page=/.test(c.url));
+
+  it("never asks for a page beyond 12 of 300 decks and keeps the cursor inside the list", async () => {
+    const { r } = await list(300);
+    await run(r);
+    const first = listCalls(r).length;
+    for (let i = 0; i < 6; i++) {
+      await run(r);
+      const cursor = (await r.store.meta<number>("record.cursor.u1"))!;
+      expect(cursor).toBeGreaterThanOrEqual(1);
+      expect(cursor).toBeLessThanOrEqual(12);
+    }
+    // the first run walks to the empty page 13 (new account); after that nothing asks for it
+    expect(
+      listCalls(r)
+        .slice(first)
+        .every((c) => pageOf(c) <= 12),
+    ).toBe(true);
+    expect((await status(r)).error).toBe("");
+  });
+
+  it("starts again at page 1 when the list got shorter than the cursor", async () => {
+    const { r } = await list(300);
+    await run(r);
+    await r.store.setMeta("record.cursor.u1", 40);
+    const before = listCalls(r).length;
+    await run(r);
+    expect(listCalls(r).slice(before).map(pageOf)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(10);
+  });
+
+  it("takes a 404 on a page beyond page 1 as the end and resets the cursor", async () => {
+    const { r, ids } = await list(300);
+    await run(r);
+    // the count claims 400 decks, but page 13 is gone
+    r.net.handlers.unshift((c) => {
+      if (c.method !== "GET" || !/\/users\/v2\/u1\/decks\/\?page=/.test(c.url)) {
+        return undefined;
+      }
+      const page = pageOf(c);
+      return page >= 13
+        ? { status: 404 }
+        : {
+            json: {
+              count: 400,
+              data: ids.slice((page - 1) * 25, page * 25).map((id) => ({ id, ...rec(1, 1) })),
+            },
+          };
+    });
+    await r.store.setMeta("record.cursor.u1", 11);
+    await run(r);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(1);
+    expect((await r.store.status()).error).toBe("");
+    expect((await status(r)).error).toBe("");
+  });
+
+  it("keeps the cursor on a page that fails, and passes it after three runs", async () => {
+    const { r, ids } = await list(300);
+    await run(r);
+    r.net.handlers.unshift((c) =>
+      c.method === "GET" && /\/users\/v2\/u1\/decks\/\?page=5&/.test(c.url)
+        ? { status: 500 }
+        : undefined,
+    );
+    void ids;
+    await r.store.setMeta("record.cursor.u1", 5);
+    await run(r);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(5);
+    await run(r);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(5);
+    await run(r);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(6);
+  });
+});

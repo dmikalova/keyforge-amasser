@@ -62,6 +62,8 @@ const connectKey = "connect.pending";
 /** NotesKey names the time of the last notes sync. */
 const notesKey = "notes.last";
 const recordKey = "record.status";
+/** A list page that fails in this many runs in a row is passed by the record walk. */
+const recordFailTries = 3;
 const mvNotesKey = "record.notes";
 
 /**
@@ -605,7 +607,12 @@ export class Engine {
       try {
         const r = await this.d.mv.decksPage(a.token, a.id, page, signal);
         this.readPages.add(`${a.id}:${page}`);
-        if (r.ids.length < mvPageSize) {
+        // The last page comes from the count of the list, or from a short or an empty page.
+        if (r.count > 0) {
+          this.lastPage.set(a.id, Math.max(1, Math.ceil(r.count / mvPageSize)));
+        } else if (r.ids.length === 0 && page > 1) {
+          this.lastPage.set(a.id, page - 1);
+        } else if (r.ids.length < mvPageSize) {
           this.lastPage.set(a.id, page);
         }
         this.casualSeen ||= r.casualSeen;
@@ -1357,40 +1364,69 @@ export class Engine {
     });
   }
 
-  /** RecordWalk reads the next list pages of an account from the stored cursor. */
+  /**
+   * RecordWalk reads the next list pages of an account from the stored cursor. The end of the
+   * list is the count of the list (a 404 or an empty page beyond it also ends it), and the
+   * cursor is saved even when a page fails. A page that fails in three runs in a row is passed.
+   */
   private async recordWalk(a: Account, signal: AbortSignal): Promise<void> {
     const { store } = this.d;
     const key = `record.cursor.${a.id}`;
+    const failKey = `record.fail.${a.id}`;
     let page = Math.max(1, (await store.meta<number>(key)) ?? 1);
     let wrapped = false;
     let reads = 0;
-    while (reads < this.p.recordPages) {
-      const end = this.lastPage.get(a.id);
-      if (end !== undefined && page > end) {
-        if (wrapped) {
+    try {
+      while (reads < this.p.recordPages) {
+        const end = this.lastPage.get(a.id);
+        if (end !== undefined && page > end) {
+          if (wrapped) {
+            page = 1;
+            break;
+          }
+          wrapped = true;
+          page = 1;
+          continue;
+        }
+        if (this.readPages.has(`${a.id}:${page}`)) {
+          page++;
+          continue;
+        }
+        if (reads > 0) {
+          await this.d.sleep(this.p.mvPage, signal);
+        }
+        let r;
+        try {
+          r = await this.mvPage(a, page, signal);
+        } catch (e) {
+          if (e instanceof HttpError && e.status === 404 && page > 1) {
+            // Beyond the end of a list that got shorter.
+            this.lastPage.set(a.id, page - 1);
+            page = 1;
+            break;
+          }
+          if (!signal.aborted) {
+            const was = await store.meta<{ page: number; n: number }>(failKey);
+            const n = was !== undefined && was.page === page ? was.n + 1 : 1;
+            if (n >= recordFailTries) {
+              await store.setMeta(failKey, { page: 0, n: 0 });
+              page++;
+            } else {
+              await store.setMeta(failKey, { page, n });
+            }
+          }
+          throw e;
+        }
+        reads++;
+        if (r.ids.length === 0 || r.ids.length < mvPageSize) {
           page = 1;
           break;
         }
-        wrapped = true;
-        page = 1;
-        continue;
-      }
-      if (this.readPages.has(`${a.id}:${page}`)) {
         page++;
-        continue;
       }
-      if (reads > 0) {
-        await this.d.sleep(this.p.mvPage, signal);
-      }
-      const r = await this.mvPage(a, page, signal);
-      reads++;
-      if (r.ids.length < mvPageSize) {
-        page = 1;
-        break;
-      }
-      page++;
+    } finally {
+      await store.setMeta(key, page);
     }
-    await store.setMeta(key, page);
   }
 
   private async notesSync(settings: Settings, signal: AbortSignal): Promise<void> {
