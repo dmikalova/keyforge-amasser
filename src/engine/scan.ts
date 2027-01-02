@@ -37,7 +37,15 @@ export const parseOpts = (v: unknown): ScanOpts => {
   if (!isObj(v) || (v["mode"] !== undefined && v["mode"] !== "add" && v["mode"] !== "refile")) {
     throw new Error("bad request");
   }
-  return v["mode"] === "refile" ? { mode: "refile" } : {};
+  const o: ScanOpts = v["mode"] === "refile" ? { mode: "refile" } : {};
+  // An old page still sends these with each scan: honour them for that scan.
+  if (v["fileAway"] === false) {
+    o.fileAway = false;
+  }
+  if (typeof v["reservedBox"] === "string" && v["reservedBox"] !== "") {
+    o.reservedBox = text(v["reservedBox"], 16);
+  }
+  return o;
 };
 
 /** DesktopEngine is the ScanEngine of the extension: the queue plus the stored settings. */
@@ -102,7 +110,9 @@ export const desktopEngine = (
     if (next !== undefined) {
       await settings.set(parseScanSettings(next, await settings.get()));
     }
-    return settings.get();
+    // The old page reads fillGaps from the answer: it must see its own choice.
+    const now = await settings.get();
+    return { ...now, fillGaps: now.fill === "lowest" };
   },
   assign: () => q.assign(),
   archivist: () => q.archivist(),

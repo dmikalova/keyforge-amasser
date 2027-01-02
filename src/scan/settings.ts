@@ -5,7 +5,8 @@
  * - `rescan`: "keep" leaves the location of a deck that has one, "assign" gives a rescan a new one.
  * - `fill`: "lowest" takes the lowest empty slot in layout order (holes get filled), "last" the
  *   first empty slot after the highest used slot (holes stay).
- * An older store has `fillGaps` instead of `fill` (true is "lowest", false is "last").
+ * An older store has `fillGaps` instead of `fill` (true is "lowest", false is "last"), and no
+ * `enabled`: it is on when there is a layout, as before.
  */
 
 export type Rescan = "keep" | "assign";
@@ -39,7 +40,8 @@ export const normalizeScanSettings = (raw: unknown): ScanSettings => {
   if (typeof raw["layout"] === "string") {
     s.layout = raw["layout"];
   }
-  s.enabled = raw["enabled"] === true;
+  // A store from before the Archivist switch has no "enabled": it filed whenever it had a layout.
+  s.enabled = typeof raw["enabled"] === "boolean" ? raw["enabled"] : s.layout.trim() !== "";
   if (raw["rescan"] === "assign") {
     s.rescan = "assign";
   }
@@ -89,6 +91,10 @@ export const parseScanSettings = (v: unknown, current: ScanSettings): ScanSettin
       throw new Error("bad request");
     }
     s.fill = v["fillGaps"] ? "lowest" : "last";
+  }
+  if (v["enabled"] === undefined && v["fillGaps"] !== undefined) {
+    // An old page (it sends layout and fillGaps, and no switch) files whenever it has a layout.
+    s.enabled = s.layout.trim() !== "";
   }
   return s;
 };

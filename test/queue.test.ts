@@ -185,6 +185,14 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
 const created = (code: string): RegisterResult => ({ kind: "owned", deckId: uuidOf(code) });
 const owned409: RegisterResult = { kind: "owned", deckId: null };
 
+/** FailPick makes the next n picks of a queue throw, as a place that fails for any reason. */
+const failPick = (q: ScanQueue, n: number): void => {
+  const o = q as unknown as { pick: (...a: unknown[]) => Promise<string | null> };
+  const real = o.pick.bind(q);
+  let left = n;
+  o.pick = (...a) => (left-- > 0 ? Promise.reject(new Error("pick")) : real(...a));
+};
+
 describe("ScanQueue", () => {
   it("registers 20 decks, marks them as mine, files them in order, 5 s apart", async () => {
     const w = world((c) => created(c));
@@ -684,11 +692,13 @@ describe("desktop engine", () => {
 
   it("reads and writes the scan settings", async () => {
     const { e } = await make();
+    // The answer also has fillGaps, which an old page reads.
     expect(await e.scanSettings()).toEqual({
       layout,
       enabled: true,
       rescan: "keep",
       fill: "last",
+      fillGaps: false,
     });
     // An old page sends fillGaps: it becomes fill, and the new fields keep their value.
     expect(await e.scanSettings({ layout: "A1 10", fillGaps: true })).toEqual({
@@ -696,12 +706,14 @@ describe("desktop engine", () => {
       enabled: true,
       rescan: "keep",
       fill: "lowest",
+      fillGaps: true,
     });
     expect(await e.scanSettings({ enabled: false, rescan: "assign", fill: "last" })).toEqual({
       layout: "A1 10",
       enabled: false,
       rescan: "assign",
       fill: "last",
+      fillGaps: false,
     });
   });
 
@@ -1445,8 +1457,8 @@ describe("placing and the sync", () => {
     void q.scan(codeN(1), add);
     await tick();
     w.takenGate.p = null;
-    w.settingsFail.n = 1;
     const q2 = w.make();
+    failPick(q2, 1);
     await expect(q2.load()).resolves.toBeUndefined();
     expect(q2.queue()[0]?.status).toBe("queued");
     expect(q2.status().banner).toContain("could not be filed");
@@ -1478,8 +1490,7 @@ describe("placing and the sync", () => {
     const w = world((c) => created(c));
     const q = w.make();
     await q.load();
-    // The first read is the scan's own (it falls back), the second is the pick's.
-    w.settingsFail.n = 2;
+    failPick(q, 1);
     await expect(q.scan(codeN(1), add)).rejects.toThrow();
     expect(q.queue()).toHaveLength(0);
     expect(q.status().left).toBe(0);
@@ -1664,8 +1675,8 @@ describe("quick scans, reset and a new account", () => {
     void q.scan(codeN(1), refile);
     await tick();
     w.takenGate.p = null;
-    w.settingsFail.n = 1;
     const q2 = w.make();
+    failPick(q2, 1);
     await q2.load();
     expect(q2.queue().at(-1)?.status).toBe("queued");
     // The lock is busy while two scans come: both see the waiting scan, and both queue for it.
@@ -3451,7 +3462,7 @@ describe("a repeat scan that files an item (review)", () => {
     expect(q.queue()[0]?.status).toBe("queued");
     w.tokenOk.on = true;
     w.settings.enabled = true;
-    w.settingsFail.n = 2;
+    failPick(q, 1);
     const again = await q.scan(codeN(1), add);
     expect(again.id).toBe(first.id);
     await q.idle();
@@ -3483,9 +3494,10 @@ describe("a deck URL is marked as mine too", () => {
 describe("the Archivist settings (scan round 3)", () => {
   it("reads an old store: fillGaps becomes fill, the new fields get their defaults", async () => {
     const { normalizeScanSettings } = await import("../src/scan/settings.ts");
+    // A store from before the switch filed whenever it had a layout: it stays on.
     expect(normalizeScanSettings({ layout: "A1 5", fillGaps: true })).toEqual({
       layout: "A1 5",
-      enabled: false,
+      enabled: true,
       rescan: "keep",
       fill: "lowest",
     });
@@ -3643,11 +3655,19 @@ describe("the Archivist settings (scan round 3)", () => {
 });
 
 describe("the bridge of the Archivist", () => {
-  it("ignores the old options, maps refile to a new slot for that scan, and answers SCAN_ASSIGN", async () => {
+  it("honours the old options, maps refile to a new slot for that scan, and answers SCAN_ASSIGN", async () => {
     const { desktopEngine, parseOpts } = await import("../src/engine/scan.ts");
     expect(parseOpts(undefined)).toEqual({});
-    expect(parseOpts({ mode: "add", fileAway: false, reservedBox: "B3" })).toEqual({});
-    expect(parseOpts({ mode: "refile", fileAway: false })).toEqual({ mode: "refile" });
+    // An old page's per-scan options are honoured (no slot for this scan, or a reserved box).
+    expect(parseOpts({ mode: "add", fileAway: false, reservedBox: "B3" })).toEqual({
+      fileAway: false,
+      reservedBox: "B3",
+    });
+    expect(parseOpts({ mode: "add", fileAway: true })).toEqual({});
+    expect(parseOpts({ mode: "refile", fileAway: false })).toEqual({
+      mode: "refile",
+      fileAway: false,
+    });
     expect(() => parseOpts({ mode: "bad" })).toThrow("bad request");
     const w = world((c) => created(c));
     w.settings.enabled = false;
@@ -3919,5 +3939,175 @@ describe("a repeat scan says nothing new (scan round 3, E)", () => {
     const rescan = await p.scan(codeN(1), add);
     expect(rescan.message).toBe("");
     expect(p.queue()[0]).toMatchObject({ slot: "B100", message: "" });
+  });
+});
+
+describe("review of round 3: the old page and the settings", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+
+  it("keeps filing for a store from before the switch, and for an old page that saves", async () => {
+    const { normalizeScanSettings, parseScanSettings } = await import("../src/scan/settings.ts");
+    const w = world((c) => created(c));
+    Object.assign(w.settings, normalizeScanSettings({ layout, fillGaps: false }));
+    expect(w.settings).toMatchObject({ enabled: true, fill: "last" });
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe("B100");
+    // A new user with no layout stays off, and an explicit switch is kept.
+    expect(normalizeScanSettings({ layout: "  " }).enabled).toBe(false);
+    expect(normalizeScanSettings({ layout, enabled: false }).enabled).toBe(false);
+    // An old page that saves its first layout turns filing on; a blank layout turns it off.
+    const fresh = normalizeScanSettings(undefined);
+    expect(parseScanSettings({ layout, fillGaps: true }, fresh)).toMatchObject({ enabled: true });
+    expect(
+      parseScanSettings({ layout: "", fillGaps: true }, { ...fresh, enabled: true }).enabled,
+    ).toBe(false);
+    // A new page that sends the switch decides.
+    expect(parseScanSettings({ layout, enabled: false, fill: "last" }, fresh).enabled).toBe(false);
+  });
+
+  it("honours fileAway false and reservedBox of an old page for one scan", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.scan(codeN(2), { mode: "add", fileAway: true, reservedBox: "C1" });
+    await q.scan(codeN(3), add);
+    await q.idle();
+    const slots = q.queue().map((i) => i.slot);
+    expect(slots[0]).toBeNull();
+    expect(slots[1]).toMatch(/^C1/);
+    expect(slots[2]).toBe("B100");
+  });
+
+  it("answers an old page save with its own fillGaps", async () => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    const w = world((c) => created(c));
+    const e = desktopEngine(w.make(), {
+      get: () => Promise.resolve({ ...w.settings }),
+      set: (s) => {
+        Object.assign(w.settings, s);
+        return Promise.resolve();
+      },
+    });
+    expect(await e.scanSettings({ layout, fillGaps: false })).toMatchObject({
+      fill: "last",
+      fillGaps: false,
+    });
+    expect(await e.scanSettings({ layout, fillGaps: true })).toMatchObject({
+      fill: "lowest",
+      fillGaps: true,
+    });
+  });
+
+  it("does not prune a claimed deck that waits for Decks", async () => {
+    const w = world((c) => (c === codeN(0) ? { kind: "claimed" } : created(c)));
+    w.kfc.locate = each((id) => Promise.resolve(id === uuidOf(codeN(0)) ? "unknown" : "ok"));
+    w.virtual.on = true;
+    const q = w.make();
+    await q.scan(codeN(0), add);
+    await w.drive(() => q.queue()[0]?.stage === "importing");
+    const first = q.queue()[0];
+    expect(first).toMatchObject({ status: "claimed", stage: "importing" });
+    // 102 finished items come after it: the prune keeps 100, and not the one that waits.
+    const inner = q as unknown as { entries: { item: unknown }[]; prune: () => void };
+    const done = await w.make().scan(codeN(1), add);
+    const rows = Array.from({ length: 102 }, (_, i) => ({
+      copyId: `x${i}`,
+      item: { ...done, id: `d${i}`, status: "owned" },
+      code: null,
+      deckId: null,
+      clone: false,
+      opts: { mode: "add", fileAway: true },
+      tries: 0,
+    }));
+    inner.entries.push(...(rows as never[]));
+    inner.prune();
+    expect(inner.entries).toHaveLength(101);
+    expect(q.queue().some((i) => i.id === first?.id)).toBe(true);
+  });
+
+  it("gives a claimed deck that is not marked as mine a slot but no wait on assign", async () => {
+    const w = world(() => ({ kind: "claimed" }));
+    // MV does not say which deck it is: the deck of a stale hash is known, but not marked as mine.
+    w.known.set(await codeHash(codeN(1)), "uuid-stale");
+    w.mv.deckForCode = () => Promise.reject(new Error("net"));
+    w.settings.enabled = false;
+    const q = w.make();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "claimed", slot: null });
+    w.settings.enabled = true;
+    expect(await q.assign()).toEqual({ ok: true, assigned: 1 });
+    expect(q.queue()[0]).toMatchObject({ status: "claimed", slot: "B100" });
+    expect(q.queue()[0]?.stage).not.toBe("importing");
+    expect(q.status().waiting).toBe(0);
+  });
+
+  it("'last' starts after the highest slot in use, and does not hand out holes", async () => {
+    const w = world((c) => created(c));
+    w.settings.layout = "A1 10";
+    w.settings.fill = "last";
+    const q = w.make();
+    const items = [];
+    for (let i = 1; i <= 10; i++) {
+      items.push(await q.scan(codeN(i), add));
+    }
+    await q.idle();
+    expect(q.queue().map((i) => i.slot)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `A${100 + i}`),
+    );
+    await q.setLocation(items[2]?.id as string, "");
+    await q.setLocation(items[5]?.id as string, "");
+    await q.scan(codeN(11), add);
+    await q.idle();
+    expect(q.queue().at(-1)?.slot).toBe("A200");
+    // 'lowest' would have taken the hole.
+    w.settings.fill = "lowest";
+    await q.scan(codeN(12), add);
+    await q.idle();
+    expect(q.queue().at(-1)?.slot).toBe("A102");
+  });
+
+  it("files nothing when the settings cannot be read, and SCAN_ASSIGN gives the slot later", async () => {
+    const w = world((c) => created(c));
+    const q = w.make();
+    await q.load();
+    w.settingsFail.n = 2;
+    const item = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(item.status === "error").toBe(false);
+    expect(q.queue()[0]).toMatchObject({ status: "owned", slot: null });
+    expect(await q.assign()).toEqual({ ok: true, assigned: 1 });
+    expect(q.queue()[0]?.slot).toBe("B100");
+  });
+
+  it("reads the settings again when a stored scan is placed after a restart", async () => {
+    const w = world((c) => created(c));
+    w.takenGate.p = new Promise<void>(() => {});
+    const q = w.make();
+    void q.scan(codeN(1), add);
+    await tick();
+    w.takenGate.p = null;
+    // The person turned the Archivist off meanwhile.
+    w.settings.enabled = false;
+    const q2 = w.make();
+    await q2.load();
+    await q2.idle();
+    expect(q2.queue()[0]?.slot).toBeNull();
+  });
+
+  it("accepts a location with a joiner from SCAN_SET_LOCATION", async () => {
+    const { locationProblem } = await import("../src/import/archivist.ts");
+    const family = "👨\u200D👩\u200D👧 A1";
+    expect(locationProblem(family)).toBeNull();
+    expect(locationProblem("👩\u{1F3FD}\u200D🚀\uFE0F 2")).toBeNull();
+    expect(locationProblem("A\u200B1")).not.toBeNull();
+    expect(locationProblem("A\u20281")).not.toBeNull();
+    const w = world((c) => created(c));
+    const q = w.make();
+    const item = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(await q.setLocation(item.id, family)).toEqual({ ok: true, slot: family });
   });
 });

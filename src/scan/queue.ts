@@ -75,11 +75,25 @@ export interface ScanOpts {
   reservedBox?: string;
 }
 
-/** What one scan does, from the settings: add keeps a slot, refile takes a new one. */
+/**
+ * What an old page asked of one scan: add keeps a slot, refile takes a new one; fileAway false
+ * gives no slot; reservedBox files into that box. The settings are read when the scan is placed.
+ */
 interface Opts {
   mode: "add" | "refile";
   fileAway: boolean;
+  reservedBox?: string;
 }
+
+/**
+ * Filing is what a scan does with the settings now: `file` gives a slot (the Archivist is on, the
+ * settings could be read, and the page did not ask for none), `refile` takes a new slot even for
+ * a deck that has one.
+ */
+const filing = (cfg: ScanSettings | null, o: Opts): { file: boolean; refile: boolean } => ({
+  file: cfg !== null && cfg.enabled && o.fileAway,
+  refile: o.mode === "refile" || cfg?.rescan === "assign",
+});
 
 /** What the page shows about the Archivist (the state of GET_STATE). */
 export interface ArchivistInfo {
@@ -780,12 +794,16 @@ export class ScanQueue {
    */
   async scan(text: string, legacy?: ScanOpts): Promise<ScanItem> {
     await this.load();
-    // The settings decide; a failed read of them fails later, in the pick, like before.
-    const cfg = await this.d.settings().then(normalizeScanSettings, () => null);
+    // The settings decide. A failed read files nothing: the item is given a slot later.
+    const cfg = await this.config();
     const opts: Opts = {
-      fileAway: cfg === null ? true : cfg.enabled,
-      mode: legacy?.mode === "refile" || cfg?.rescan === "assign" ? "refile" : "add",
+      fileAway: legacy?.fileAway !== false,
+      mode: legacy?.mode === "refile" ? "refile" : "add",
+      ...(legacy?.reservedBox === undefined || legacy.reservedBox === ""
+        ? {}
+        : { reservedBox: legacy.reservedBox }),
     };
+    const now = filing(cfg, opts);
     this.autoSync();
     // The scans that could not be placed before get another try.
     await this.placeWaiting();
@@ -837,7 +855,7 @@ export class ScanQueue {
     item.clone = entry.clone;
     // A code that is in the list already moves to the end (the newest), and is not added again. A
     // refile wants a new slot: it makes its own item.
-    if (opts.mode === "add" || !opts.fileAway) {
+    if (!(now.file && now.refile)) {
       const again = this.entries.findLast(
         (x) =>
           x.item.copyId !== "" &&
@@ -845,7 +863,7 @@ export class ScanQueue {
             (hash !== null && this.copies.get(x.copyId)?.hash === hash)),
       );
       if (again !== undefined) {
-        return this.bump(again, entry.code, opts, hash);
+        return this.bump(again, entry.code, opts, now.file, hash);
       }
     }
     // Store the scan before it waits for its place: a worker that stops keeps it.
@@ -896,6 +914,7 @@ export class ScanQueue {
     e: Entry,
     code: string | null,
     opts: Opts,
+    file: boolean,
     hash: string | null,
   ): Promise<ScanItem> {
     this.entries = this.entries.filter((x) => x !== e);
@@ -926,7 +945,7 @@ export class ScanQueue {
     // An item that has no slot (it was scanned without filing, the layout was full, or the person
     // cleared the text) is filed by this scan: the normal place path, with the checks made again
     // under the lock.
-    if (opts.fileAway && copy !== undefined && copy.slot === null && e.placed !== false) {
+    if (file && copy !== undefined && copy.slot === null && e.placed !== false) {
       e.opts = opts;
       // Like a new scan: stored as not placed, so that the loop leaves it alone and a restart
       // places it again, and marked as placing, so that placeWaiting does not place it too.
@@ -994,15 +1013,18 @@ export class ScanQueue {
       e.item.deckId = copy.deckId;
     }
     e.item.name = deckName(copy.name) ?? e.item.name;
-    if (copy.slot !== null && (e.opts.mode === "add" || !e.opts.fileAway)) {
+    // The settings are read now, not when the scan was made: a restart or a later place sees them.
+    const cfg = await this.config();
+    const f = filing(cfg, e.opts);
+    if (copy.slot !== null && !(f.file && f.refile)) {
       // The row shows the slot already: no message.
       e.item.slot = copy.slot;
       return;
     }
-    if (!e.opts.fileAway) {
+    if (!f.file || cfg === null) {
       return;
     }
-    const slot = await this.pick(e, copy);
+    const slot = await this.pick(e, copy, cfg);
     if (gen !== this.gen) {
       return this.restart(e, copy, hash);
     }
@@ -1042,8 +1064,16 @@ export class ScanQueue {
     }
   }
 
-  private async pick(e: Entry, copy: Copy): Promise<string | null> {
-    const s = normalizeScanSettings(await this.d.settings());
+  /** Config reads the settings; a failed read is null, and then nothing is filed. */
+  private async config(): Promise<ScanSettings | null> {
+    try {
+      return normalizeScanSettings(await this.d.settings());
+    } catch {
+      return null;
+    }
+  }
+
+  private async pick(e: Entry, copy: Copy, s: ScanSettings): Promise<string | null> {
     // A blank layout turns the filing off: no slot, no error.
     if (s.layout.trim() === "") {
       return null;
@@ -1060,20 +1090,25 @@ export class ScanQueue {
       e.item.message = "Could not read your locations from keyforge.cards, try again";
       return null;
     }
+    const reserved = e.opts.reservedBox ?? "";
+    // The policy "last" starts after the highest slot in use or taken, not after the last pick:
+    // a hole that a person made is not handed out.
     const pick: Pick = nextSlot(
       layout.boxes,
       {
         used: state.used,
-        last: this.state.lastSlot,
+        last: null,
         ...(state.taken === null ? {} : { taken: state.taken }),
       },
-      s.fill === "lowest" ? "fillGaps" : "append",
+      reserved !== "" ? { reserved } : s.fill === "lowest" ? "fillGaps" : "append",
     );
     if ("error" in pick) {
       e.item.message = pick.error;
       return null;
     }
-    this.state.lastSlot = pick.slot;
+    if (reserved === "" && s.fill === "last") {
+      this.state.lastSlot = pick.slot;
+    }
     if (pick.newBox) {
       this.state.banner = `Started new box ${pick.box.id}`;
     }
@@ -1191,7 +1226,7 @@ export class ScanQueue {
         layout.boxes as Box[],
         {
           used: new Set(state.used),
-          last: this.state.lastSlot,
+          last: null,
           ...(state.taken === null ? {} : { taken: state.taken }),
         },
         mode,
@@ -1255,7 +1290,10 @@ export class ScanQueue {
             e.code === null &&
             !copy.clone &&
             e.item.deckId !== null &&
-            (st === "owned" || st === "filed" || (st === "claimed" && e.wait === undefined))
+            (st === "owned" ||
+              st === "filed" ||
+              // A claimed deck that is not marked as mine gets no wait (Decks would not know it).
+              (st === "claimed" && e.wait === undefined && this.minedIds.has(e.item.deckId ?? "")))
           ) {
             // The deck is in the collection of kf.c: the waiting loop writes its text.
             this.startWait(e);
@@ -1515,7 +1553,7 @@ export class ScanQueue {
         e.code === null &&
         e.item.status !== "queued" &&
         e.item.status !== "working" &&
-        e.item.status !== "waiting";
+        !isWaiting(e);
       if (finished && done > keepDone) {
         done--;
         return false;
@@ -2158,7 +2196,8 @@ export class ScanQueue {
     if (other === undefined) {
       return copy;
     }
-    if (e.opts.mode === "add" || !e.opts.fileAway) {
+    const f = filing(await this.config(), e.opts);
+    if (!(f.file && f.refile)) {
       other.hash ??= copy.hash;
       other.name ??= copy.name ?? null;
       other.status = copy.status;

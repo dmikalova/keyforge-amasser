@@ -1129,3 +1129,48 @@ describe("layout rules of scan round 3 (H)", () => {
     expect(boxSummary(parseLayout("{"))).toBeNull();
   });
 });
+
+describe("prefixes that differ only in case (review)", () => {
+  const g = (prefix: string, from: number, to: number) => ({
+    prefix,
+    primary: { kind: "letters", from: "A", to: "A" },
+    secondary: { from, to },
+    capacity: 10,
+  });
+  it("refuses them when their boxes overlap", () => {
+    const e = parseLayout(JSON.stringify({ v: 2, groups: [g("a", 1, 3), g("A", 2, 5)] })).errors;
+    expect(e?.[0]?.message).toBe("Group 1 and group 2 overlap at aA2-aA3");
+  });
+  it("refuses the same box ID in another case, and allows ranges that do not meet", () => {
+    const one = (prefix: string) => ({
+      prefix,
+      primary: { kind: "numbers", from: 1, to: 1 },
+      capacity: 10,
+    });
+    const e = parseLayout(JSON.stringify({ v: 2, groups: [one("é"), one("É")] })).errors;
+    expect(e?.[0]?.message).toContain("overlap");
+    expect(
+      parseLayout(JSON.stringify({ v: 2, groups: [g("a", 1, 3), g("A", 4, 5)] })).errors,
+    ).toBeUndefined();
+  });
+});
+
+describe("line separators in a prefix (review)", () => {
+  it("strips U+2028 and U+2029, and keeps a family emoji that the import accepts", () => {
+    const family = "👨\u200D👩\u200D👧";
+    const l = parseLayout(
+      JSON.stringify({
+        v: 2,
+        groups: [
+          {
+            prefix: `${family}\u2028\u2029 `,
+            primary: { kind: "letters", from: "A", to: "A" },
+            capacity: 10,
+          },
+        ],
+      }),
+    );
+    expect(l.spec?.groups[0]?.prefix).toBe(`${family} `);
+    expect(l.boxes?.[0]?.id).toBe(`${family} A`);
+  });
+});

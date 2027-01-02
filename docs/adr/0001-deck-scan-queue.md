@@ -137,3 +137,11 @@ status `clone`.
   Its first scan calls MV, gets a 409, and then stores the hash.
 - The MV web uses `X-Authorization`. The current Amasser GET calls use
   `Authorization: Token`. Use the header that the register route accepts.
+
+## Amendment 2027-01-02: the Archivist settings and the importing stage
+
+The scan options move to the stored settings `{ layout, enabled, rescan, fill }` (plan,
+"Scan round 3"). A store without `enabled` is on when it has a layout. The stage
+`waiting` is `importing`: the queue polls only the oldest waiting item, one deck a
+request, 5 s after kf.c accepted it, then the gap grows by 1.3 up to 60 s, 27 polls in
+all. `SCAN_ASSIGN` gives a slot to the items that lack one.

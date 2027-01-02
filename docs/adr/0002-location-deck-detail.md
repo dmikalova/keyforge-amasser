@@ -223,3 +223,23 @@ arithmetic (`C1 5` is not `C105`), and the position has its full width. A text
 that gives more than one box or position is ignored, as free text is. The
 exact slots, and the slots of a new box after the last one (E7), read as
 before.
+
+## Amendment 2027-01-02: prefixes, empty ends, overlap (scan round 3)
+
+- The `prefix` is any Unicode text, up to 16 code points, stored as typed: no upper case,
+  no trim. Only control characters, bidi controls and zero-width characters are removed,
+  except U+200D and U+FE0F, which emoji need. The import accepts the same characters
+  (it still refuses U+200B, U+200C, U+200E, U+200F, U+2028 and U+2029). The `suffix` is no
+  longer offered, but a stored one is read as before. `sep` keeps `A-Z 0-9 . _ -`.
+- A person's text is matched with a simple case folding of each code point, independent of
+  the locale. The stored text never changes. Punctuation and spaces between the parts of
+  a slot are free.
+- An empty end of a range is filled: letters go to `Z` (as many letters as the start),
+  numbers to the next multiple of 10 above the start (4 gives 10, 32 gives 40, 156 gives
+  160). The secondary index does the same. A given end is not changed.
+- Groups must not overlap. Two groups overlap when they make the same prefix, sep and
+  padding and their primary and secondary ranges meet: "Group 1 and group 2 overlap at
+  A1-A5". Prefixes that differ only in case count as the same. The check of the same box
+  ID stays.
+- `boxSummary(layout)` returns `{ boxes, slots, groups: [{ first, last, perBox }] }` (the
+  first two and the last two box IDs of each group), or null for a layout with errors.

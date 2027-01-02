@@ -134,7 +134,7 @@ const affixRe = /^[A-Z0-9._-]*$/;
  */
 /* eslint-disable no-control-regex */
 const invisibleRe =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu;
+  /[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2028\u2029\u2060-\u2069\ufeff]/gu;
 /* eslint-enable no-control-regex */
 
 /** CleanPrefix strips the characters that a prefix cannot have. It does not trim or change case. */
@@ -502,9 +502,10 @@ const collides = (a: Box, b: Box, work: { left: number }): boolean | null => {
  * example "A1-A5", or null. (Boxes with the same ID by other ways are found by the ID check.)
  */
 const overlap = (a: Group, b: Group): string | null => {
+  // Prefixes that differ only in case are the same to the matching (fold), so they overlap too.
   const same =
-    (a.prefix ?? "") === (b.prefix ?? "") &&
-    (a.suffix ?? "") === (b.suffix ?? "") &&
+    fold(a.prefix ?? "") === fold(b.prefix ?? "") &&
+    fold(a.suffix ?? "") === fold(b.suffix ?? "") &&
     (a.secondary === undefined) === (b.secondary === undefined) &&
     (a.secondary === undefined || (a.sep ?? "") === (b.sep ?? "")) &&
     a.primary.kind === b.primary.kind &&
@@ -579,6 +580,8 @@ export const compile = (input: LayoutSpec): Layout => {
   const boxes: Box[] = [];
   const byId = new Map<string, Box>();
   const seen: [Group, number][] = [];
+  // The IDs as the matching sees them: "a1" and "A1" cannot be told apart by a person's text.
+  const folded = new Set<string>();
   spec.groups.forEach((g, gi) => {
     const line = gi + 1;
     const bad = checkGroup(g);
@@ -600,7 +603,7 @@ export const compile = (input: LayoutSpec): Layout => {
     }
     seen.push([g, gi]);
     const made = expand(g, gi);
-    const dup = made.find((b) => byId.has(b.id));
+    const dup = made.find((b) => byId.has(b.id) || folded.has(fold(b.id)));
     if (dup !== undefined) {
       err(line, `box ${dup.id} is already in the layout`);
       return;
@@ -621,6 +624,7 @@ export const compile = (input: LayoutSpec): Layout => {
       }
     }
     for (const b of made) {
+      folded.add(fold(b.id));
       byId.set(b.id, b);
       boxes.push(b);
     }

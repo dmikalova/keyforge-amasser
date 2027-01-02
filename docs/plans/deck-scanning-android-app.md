@@ -172,18 +172,22 @@ only makes the label; kf.c has no notion of a slot. A scanned new deck is
    `labelled` (kf.c got the copy, and the label is its Location text).
 3. kf.c claimed the deck as mine (`POST /api/amasser/mine`). kf.c queues the
    load of a deck that it does not know.
-4. Decks has loaded the deck and has the Location text. The item has status
-   `waiting` and stage `waiting` ("Waiting for Decks"). The queue polls
+4. Decks has loaded the deck and has the Location text. The item has stage
+   `importing` (internally status `waiting`; a claimed deck keeps status
+   `claimed`) and an empty message. The queue polls
    `PUT /api/amasser/locations` with `{items:[{deckId,location}]}`: the result
    `unknown` means that kf.c has no such claimed deck yet; `ok` ends the wait.
-   The polls run 10 s, 20 s, 40 s, up to 5 min apart, at most 12 (about 35
-   min). The next poll time and the count are stored with the item, so that a
-   worker restart goes on. After the last poll the item is an `error` ("Decks
-   has not loaded this deck yet") with stage `waiting`, and Retry waits again.
+   Only the oldest waiting item is polled, one deck in a request. The first poll
+   is 5 s after kf.c accepted the deck, then the gap grows by 1.3 up to 60 s, 27
+   polls in all (about 20 min). The next poll time and the count are stored with
+   the item, so that a worker restart goes on. When an item ends, the next oldest
+   starts at once with a new gap. After the last poll the item is an `error`
+   ("Decks has not loaded this deck, or this account cannot claim it. Retry
+   later") with stage `importing`, and Retry waits again.
 5. Status `owned`, stage `done`.
 
-Each poll cycle sends ONE request with all the decks that are due (up to 200), because
-the site limits the requests of an IP (20 a second, 2000 an hour, then a ban after
+A poll sends ONE deck (the older rule, one request with all the decks that are due, is
+gone), because the site limits the requests of an IP (20 a second, 2000 an hour, then a ban after
 repeated denials; 600 a minute for the route). A 429 is not a poll: the whole waiting
 loop waits for Retry-After (at least 30 s, doubling, at most 10 min), and after 6
 denials in a row it stops until the next scan, Retry or restart. The result
@@ -593,3 +597,30 @@ through the same stages (registered, labelled, waiting for Decks, done). The sta
 stays `claimed` and the message "Claimed by another user". The Archivist import marks
 a deck that kf.c answers `unknown` for, and asks again after 1, 2 and 3 minutes before
 it lists the deck as skipped.
+
+### Scan round 3 (2027-01-02): the Archivist settings
+
+The options of a scan (`mode`, `fileAway`, `reservedBox`) are replaced by stored
+settings `{ layout, enabled, rescan, fill }`:
+
+- `enabled` (default off for a new person): off registers, claims, names and marks the
+  deck as mine, but gives no slot and never touches a location. A store from before the
+  switch has no `enabled`: it is on when it has a layout, so that nobody stops getting
+  slots. An old page that saves `{layout, fillGaps}` turns it on the same way.
+- `rescan`: `keep` (default) leaves the slot of a deck that has one; `assign` gives a
+  rescan a new slot.
+- `fill`: `lowest` (default) takes the lowest empty slot, `last` the slot after the
+  highest slot in use or taken (holes a person made stay empty). The old `fillGaps` is
+  `lowest` when true, `last` when false, and `SCAN_SETTINGS` still answers `fillGaps`.
+- While an old page is in use its per-scan options still count for that scan:
+  `fileAway: false` gives no slot, `reservedBox` files into that box, `mode: "refile"`
+  takes a new slot. The settings are read when the scan is placed (also after a restart);
+  when they cannot be read nothing is filed, and `SCAN_ASSIGN` gives the slot later.
+- State: `scanFillExamples {lowest, last}`, `scanNoSlots`, `scanBacklog`. Message
+  `SCAN_ASSIGN` (capability `scan-assign`) gives a slot to the items that lack one; off
+  answers `{ok:false,error:'Archivist is off'}`. Capability `scan-archivist`.
+- A claimed deck that is not marked as mine gets no wait on `SCAN_ASSIGN` (Decks would
+  not know it).
+- The name of a deck comes from the MV register answer, the public codes route, a name
+  route of kf.c (not there yet) or `GET /api/decks/v2/<id>/` with the MV login, and is
+  tried again later a limited number of times.
