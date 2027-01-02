@@ -34,6 +34,8 @@ export interface RecordStatus {
   unavailable: boolean;
   /** keyforge.cards has no such route (an old server). */
   unsupported: boolean;
+  /** Why the run did not sync (no kf.c account, no MV access...), in plain words, or "". */
+  skipped: string;
   /** A short fixed text, or "". */
   error: string;
 }
@@ -53,6 +55,7 @@ export const emptyRecord = (): RecordStatus => ({
   syncNotes: false,
   unavailable: false,
   unsupported: false,
+  skipped: "",
   error: "",
 });
 
@@ -277,6 +280,8 @@ export interface NotesStatus {
   /** The person did not turn the note sync on (on keyforge.cards): nothing was read. */
   off: boolean;
   unsupported: boolean;
+  /** Why the run did not sync, in plain words, or "". */
+  skipped: string;
   error: string;
 }
 
@@ -294,6 +299,7 @@ export const emptyNotes = (): NotesStatus => ({
   shared: 0,
   off: false,
   unsupported: false,
+  skipped: "",
   error: "",
 });
 
@@ -472,6 +478,7 @@ export const addNotes = (a: NotesStatus, b: NotesStatus): NotesStatus => ({
   shared: a.shared + b.shared,
   off: a.off || b.off,
   unsupported: a.unsupported || b.unsupported,
+  skipped: a.skipped === "" ? b.skipped : a.skipped,
   error: a.error === "" ? b.error : a.error,
 });
 
@@ -487,23 +494,33 @@ export interface MvSyncStatus {
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
-/** DescribeRecord gives the plain-word lines of the record status. */
+/** When gives the time of a run in the lines, so that an old status is not taken for a new one. */
+const when = (at: number): string =>
+  at <= 0 ? "" : ` Last run: ${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC.`;
+
+/** DescribeRecord gives the plain-word lines of the record status and the note status. */
 export const describeRecord = (st: RecordStatus | null, notes: NotesStatus | null): string[] => {
   const lines: string[] = [];
   if (st === null) {
     lines.push("The record sync of Master Vault has not run yet.");
+  } else if (st.skipped !== "") {
+    lines.push(`Scores: not synced, ${st.skipped}.${when(st.at)}`);
   } else if (st.unsupported) {
-    lines.push("keyforge.cards does not support the record sync yet, so no record was sent.");
+    lines.push(
+      `keyforge.cards does not support the record sync yet, so no record was sent.${when(st.at)}`,
+    );
   } else if (st.unavailable) {
     lines.push(
       "Scores unavailable: Master Vault did not give the casual wins and losses in its deck " +
-        "list, so no scores were sent or changed on either site.",
+        `list, so no scores were sent or changed on either site.${when(st.at)}`,
     );
+  } else if (st.error !== "" && st.decks === 0) {
+    lines.push(`Scores: not synced. ${st.error}.${when(st.at)}`);
   } else {
     lines.push(
       `Scores: ${plural(st.decks, "deck", "decks")} read from Master Vault, ` +
         `${st.ok} new on keyforge.cards, ${st.same} already the same, ` +
-        `${st.pushed} written to Master Vault.`,
+        `${st.pushed} written to Master Vault.${when(st.at)}`,
     );
     if (st.kept > 0) {
       lines.push(
@@ -526,23 +543,29 @@ export const describeRecord = (st: RecordStatus | null, notes: NotesStatus | nul
           "and was skipped: the owner of the scores is not sure.",
       );
     }
-  }
-  if (st !== null && st.error !== "") {
-    lines.push(st.error + ".");
+    if (st.error !== "") {
+      lines.push(st.error + ".");
+    }
   }
   if (notes === null) {
     lines.push("Notes: not synced. Turn on the note sync in the settings on keyforge.cards.");
+  } else if (notes.skipped !== "") {
+    lines.push(`Notes: not synced, ${notes.skipped}.${when(notes.at)}`);
   } else if (notes.off) {
-    lines.push("Notes: not synced. Turn on the note sync in the settings on keyforge.cards.");
+    lines.push(
+      `Notes: not synced. Turn on the note sync in the settings on keyforge.cards.${when(notes.at)}`,
+    );
   } else if (notes.unsupported) {
-    lines.push("keyforge.cards does not support the note sync yet.");
+    lines.push(`keyforge.cards does not support the note sync yet.${when(notes.at)}`);
+  } else if (notes.error !== "" && notes.read === 0) {
+    lines.push(`Notes: not synced. ${notes.error}.${when(notes.at)}`);
   } else {
     lines.push(
       `Notes: ${plural(notes.read, "deck", "decks")} read from Master Vault, ` +
         `${notes.ok} new on keyforge.cards, ${notes.same} already the same, ` +
         `${notes.pushed} written to Master Vault` +
         (notes.kept > 0 ? `, ${plural(notes.kept, "conflict", "conflicts")} kept` : "") +
-        ".",
+        `.${when(notes.at)}`,
     );
     if (notes.shared > 0) {
       lines.push(

@@ -3,6 +3,7 @@ import { redact } from "./redact.ts";
 import { mergeNote, mergeTags } from "./merge.ts";
 import {
   addNotes,
+  emptyNotes,
   emptyRecord,
   type NotesStatus,
   sendNotes,
@@ -211,8 +212,6 @@ export class Engine {
   private listed = new Map<string, Set<string>>();
   /** Whether a list page of the running sync had a casual field. */
   private casualSeen = false;
-  /** What the record step read of the note switch in this run (read again before any note call). */
-  private notesOn = false;
   /** The list pages that the running sync read, by account ("id:page"), and each list's last page. */
   private readPages = new Set<string>();
   private lastPage = new Map<string, number>();
@@ -375,7 +374,6 @@ export class Engine {
     this.casual = new Map();
     this.listed = new Map();
     this.casualSeen = false;
-    this.notesOn = false;
     this.readPages = new Set();
     this.lastPage = new Map();
     this.noAccess = new Set();
@@ -1210,15 +1208,15 @@ export class Engine {
   private async recordSync(settings: Settings, signal: AbortSignal): Promise<void> {
     const { store } = this.d;
     const ka = (await store.accounts("kfc")).find((x) => !x.signedOut);
-    if (ka === undefined || !settings.targets.kfc || !(await this.reach("mv"))) {
+    const why = await this.recordSkip(settings, ka !== undefined);
+    if (why !== "" || ka === undefined) {
+      // A skipped run says so: the status must not keep an old success.
+      await store.setMeta(recordKey, { ...emptyRecord(), at: this.d.now(), skipped: why });
       return;
     }
     const mvs = (await store.accounts("mv")).filter(
       (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
     );
-    if (mvs.length === 0) {
-      return;
-    }
     await this.progress("Master Vault record");
     for (const a of mvs) {
       await this.each(a, signal, () => this.recordWalk(a, signal));
@@ -1242,7 +1240,6 @@ export class Engine {
           !this.casualSeen && this.readPages.size > 0,
           skipped,
         );
-        this.notesOn = st.syncNotes;
         await store.setMeta(recordKey, st);
       } catch (e) {
         // The status must not keep showing an old good run; the log has the error of the run.
@@ -1313,9 +1310,9 @@ export class Engine {
   private async mvNotesSync(settings: Settings, signal: AbortSignal): Promise<void> {
     const { store } = this.d;
     const ka = (await store.accounts("kfc")).find((x) => !x.signedOut);
-    // The record step read the switch at the start of the run; sendNotes reads it again before
-    // the first note call, so a switch that was turned off meanwhile is honoured.
-    if (ka === undefined || !this.notesOn || !settings.targets.kfc || !(await this.reach("mv"))) {
+    const why = await this.recordSkip(settings, ka !== undefined);
+    if (why !== "" || ka === undefined) {
+      await store.setMeta(mvNotesKey, { ...emptyNotes(), at: this.d.now(), skipped: why });
       return;
     }
     const mvs = (await store.accounts("mv")).filter(
@@ -1323,7 +1320,31 @@ export class Engine {
     );
     const shared = await this.sharedDecks();
     await this.each(ka, signal, async () => {
-      const env = this.recordEnv(ka.token, "notes", signal);
+      try {
+        await this.mvNotesRun(ka.token, mvs, shared, signal);
+      } catch (e) {
+        if (!signal.aborted) {
+          await store.setMeta(mvNotesKey, {
+            ...emptyNotes(),
+            at: this.d.now(),
+            error: "The last note sync failed: see the sync log",
+          });
+        }
+        throw e;
+      }
+    });
+  }
+
+  /** MvNotesRun reads the notes of the next decks of each account and stores the status. */
+  private async mvNotesRun(
+    kfcToken: string,
+    mvs: Account[],
+    shared: Set<string>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { store } = this.d;
+    {
+      const env = this.recordEnv(kfcToken, "notes", signal);
       let total: NotesStatus | null = null;
       let left = this.p.noteReads;
       const skippedIds = new Set<string>();
@@ -1357,11 +1378,31 @@ export class Engine {
           break;
         }
       }
-      if (total !== null) {
-        total.shared = skippedIds.size;
-        await store.setMeta(mvNotesKey, total);
-      }
-    });
+      // No deck to read (no account, no deck): still a fresh status.
+      const out = (total as NotesStatus | null) ?? { ...emptyNotes(), at: this.d.now() };
+      out.shared = skippedIds.size;
+      await store.setMeta(mvNotesKey, out);
+    }
+  }
+
+  /**
+   * RecordSkip tells why the record and note steps cannot run, in plain words, or "" when they
+   * can (a kf.c account, the kf.c target, the MV access and a signed-in MV account).
+   */
+  private async recordSkip(settings: Settings, hasKfc: boolean): Promise<string> {
+    if (!hasKfc) {
+      return "no keyforge.cards account is connected";
+    }
+    if (!settings.targets.kfc) {
+      return "keyforge.cards is not a sync target";
+    }
+    if (!(await this.reach("mv"))) {
+      return "Master Vault access is not allowed";
+    }
+    const mvs = (await this.d.store.accounts("mv")).filter(
+      (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
+    );
+    return mvs.length === 0 ? "no Master Vault account is signed in" : "";
   }
 
   /**

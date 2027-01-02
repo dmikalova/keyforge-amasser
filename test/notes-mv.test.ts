@@ -94,7 +94,8 @@ describe("MV notes", () => {
     await run(r);
     expect(reads(r)).toHaveLength(0);
     expect(r.net.count("PUT", putUrl)).toBe(0);
-    expect(await r.store.meta("record.notes")).toBeUndefined();
+    // the status says so: it never keeps an old success
+    expect(await status(r)).toMatchObject({ off: true, read: 0 });
   });
 
   it("reads each deck once, sends the note text, an empty text for no note", async () => {
@@ -317,9 +318,78 @@ describe("the status lines of the notes", () => {
     r.net.on("PUT", putUrl, answer("ok"));
     await run(r);
     const s = await readMvSyncStatus(r.store);
-    expect(s.lines.at(-1)).toBe(
-      "Notes: 1 deck read from Master Vault, 1 new on keyforge.cards, 0 already the same, 0 written to Master Vault.",
+    expect(s.lines.at(-1)).toMatch(
+      /^Notes: 1 deck read from Master Vault, 1 new on keyforge.cards, 0 already the same, 0 written to Master Vault\. Last run: \d{4}-\d\d-\d\d \d\d:\d\d UTC\.$/,
     );
     expect(JSON.stringify(s)).not.toContain('"t"');
+  });
+});
+
+describe("a status never stays an old success", () => {
+  const good = async () => {
+    const { r } = await setup({ ids: ["a"], notes: { a: [{ id: "n", text: "t" }] } });
+    r.net.on("PUT", putUrl, answer("ok"));
+    r.net.on("PUT", `${kf}/scores`, () => ({ json: { mode: "keep", results: [] } }));
+    await run(r);
+    expect(await status(r)).toMatchObject({ read: 1, ok: 1, skipped: "" });
+    return r;
+  };
+  const rec = async (r: ReturnType<typeof rig>) =>
+    (await r.store.meta<{ at: number; skipped: string }>("record.status"))!;
+
+  it("turns to off when the note switch is turned off", async () => {
+    const r = await good();
+    const at = (await status(r)).at;
+    r.net.handlers.unshift((c) =>
+      c.method === "GET" && c.url === `${kf}/sync`
+        ? { json: { conflictMode: "keep", syncNotes: false } }
+        : undefined,
+    );
+    await run(r);
+    const st = await status(r);
+    expect(st).toMatchObject({ off: true, read: 0 });
+    expect(st.at).toBeGreaterThan(at);
+  });
+
+  it("turns to an error when the note step throws", async () => {
+    const r = await good();
+    r.net.handlers.unshift((c) =>
+      c.method === "PUT" && c.url === putUrl ? { status: 500 } : undefined,
+    );
+    await run(r);
+    const st = await status(r);
+    expect(st.read).toBe(0);
+    expect(st.error).toContain("failed");
+    expect((await readMvSyncStatus(r.store)).lines.at(-1)).toContain("Notes: not synced");
+  });
+
+  it("says why when kf.c is signed out, off, MV access is gone or no MV account is in", async () => {
+    const reasons: [string, (r: ReturnType<typeof rig>) => Promise<void>][] = [
+      [
+        "no keyforge.cards account is connected",
+        async (r) => r.store.signOut("kfc", "k1", "refresh"),
+      ],
+      [
+        "keyforge.cards is not a sync target",
+        async (r) => {
+          const s = defaults();
+          s.targets.dok = false;
+          s.targets.kfc = false;
+          await r.store.setSettings(s);
+        },
+      ],
+      ["Master Vault access is not allowed", async (r) => void r.noAccess.add("mv")],
+      ["no Master Vault account is signed in", async (r) => r.store.signOut("mv", "u1", "good")],
+    ];
+    for (const [why, change] of reasons) {
+      const r = await good();
+      await change(r);
+      await run(r);
+      expect(await rec(r)).toMatchObject({ skipped: why });
+      expect(await status(r)).toMatchObject({ skipped: why });
+      const lines = (await readMvSyncStatus(r.store)).lines;
+      expect(lines[0]).toContain(`Scores: not synced, ${why}`);
+      expect(lines.at(-1)).toContain(`Notes: not synced, ${why}`);
+    }
   });
 });

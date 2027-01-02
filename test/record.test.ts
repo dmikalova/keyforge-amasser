@@ -117,7 +117,8 @@ describe("the casual record", () => {
     const { r } = await setup({ casual: {} });
     await run(r);
     expect(puts(r)).toHaveLength(0);
-    expect(r.net.count("GET", `${kf}/sync`)).toBe(1);
+    // the record step and the note step each read the switch
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
     expect(r.net.calls.filter((c) => /\/api\/decks\/v2\//.test(c.url))).toHaveLength(0);
     expect(await status(r)).toMatchObject({ unavailable: true, pushed: 0 });
     expect((await r.store.status()).error).toBe("");
@@ -262,7 +263,7 @@ describe("the casual record", () => {
     r.net.on("PUT", scores, () => ({ json: { mode: "keep", results: [] } }));
     await run(r);
     await run(r);
-    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(4);
   });
 
   it("doubles the wait on a 429, gives up after three tries and leaves the rest", async () => {
@@ -426,12 +427,12 @@ describe("the status of the MV sync", () => {
     r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
     await run(r);
     const s = await readMvSyncStatus(r.store);
-    expect(s.lines[0]).toBe(
-      "Scores: 3 decks read from Master Vault, 1 new on keyforge.cards, 0 already the same, 1 written to Master Vault.",
+    expect(s.lines[0]).toMatch(
+      /^Scores: 3 decks read from Master Vault, 1 new on keyforge.cards, 0 already the same, 1 written to Master Vault\. Last run: \d{4}-\d\d-\d\d \d\d:\d\d UTC\.$/,
     );
     expect(s.lines[1]).toContain("1 deck has different scores on the two sites");
     expect(s.lines.at(-1)).toContain("Notes: not synced");
-    expect(s.notes).toBeNull();
+    expect(s.notes).toMatchObject({ off: true });
   });
 
   it("has nothing before a first run", async () => {
