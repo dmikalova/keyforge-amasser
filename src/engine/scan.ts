@@ -65,6 +65,18 @@ export const desktopEngine = (
   retryAll: () => q.retryAll(),
   dismissAll: () => q.dismissAll(),
   dismiss: async (id) => q.dismiss(text(id, 32)),
+  setLocation: async (id, value) => {
+    // The page sends any value: a wrong type or length is a refusal, not a throw.
+    if (
+      typeof id !== "string" ||
+      id.length > 32 ||
+      typeof value !== "string" ||
+      value.length > 200
+    ) {
+      return { ok: false, error: "Bad request" };
+    }
+    return q.setLocation(id, value);
+  },
   status: async () => {
     await q.load();
     return { ...q.status(), ...(await account.get()) };

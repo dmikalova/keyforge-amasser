@@ -12,6 +12,7 @@ describe("the capabilities of HELLO", () => {
       "scan-stage",
       "import-archivist",
       "scan-account",
+      "scan-edit-location",
     ]) {
       expect(capabilities).toContain(name);
     }

@@ -12,4 +12,5 @@ export const capabilities: readonly string[] = [
   "scan-stage",
   "import-archivist",
   "scan-account",
+  "scan-edit-location",
 ];

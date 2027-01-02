@@ -24,6 +24,11 @@ export interface ScanEngine {
   /** Dismiss every item that is not waiting or running. */
   dismissAll(): Promise<void>;
   dismiss(id: string): Promise<void>;
+  /** Edit the location of an item. An empty text clears it. */
+  setLocation(
+    id: string,
+    text: string,
+  ): Promise<{ ok: true; slot: string | null } | { ok: false; error: string }>;
   /** The queue length, the time left, and the banner text. */
   status(): Promise<ScanStatus>;
   /** Ask MV again which account the cookie has (the page got the focus). */

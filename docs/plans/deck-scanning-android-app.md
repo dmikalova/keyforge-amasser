@@ -128,11 +128,38 @@ interface ScanEngine {
   retry(id: string): Promise<void>;
   retryAll(): Promise<void>;
   dismissAll(): Promise<void>; // every item that is not waiting or running
+  // Edit the location of an item; "" clears it (capability scan-edit-location).
+  setLocation(
+    id: string,
+    text: string,
+  ): Promise<{ ok: true; slot: string | null } | { ok: false; error: string }>;
   status(): Promise<QueueStatus>; // left, eta, banner text
   linkClone(copyId: string, to: { code: string } | { deckId: string }): Promise<void>;
   onChange(cb: (s: QueueStatus) => void): () => void;
 }
 ```
+
+### Feedback batch of 2027-01-02
+
+- **Item fields** the page can use: `id`, `status` (`queued`, `working`, `owned`,
+  `claimed`, `invalid`, `error`, `clone`, `filed`, `waiting`), `stage`, `slot`
+  (the Location text), `name`, `deckId`, `message`, and `scannedAt` (ms).
+- **Claimed by another user** is no error. The deck gets a slot, its deck ID and
+  name from the public codes route, and a copy on kf.c; kf.c writes the text from
+  the copy (no `PUT /locations`: the deck is not the person's). The status stays
+  `claimed`.
+- **The name**: when an answer has none, the public codes route is asked once for each
+  scan after the filing, at the MV pace. A failure changes nothing else.
+- **A repeat scan** of a code that has an item (add mode) moves that item to the end of
+  the list with a new `scannedAt`; status and slot stay; it runs again only if it was an
+  error. A refile makes a new item.
+- **`SCAN_SET_LOCATION` `{id, text}`** (capability `scan-edit-location`) answers
+  `{ok: true, slot}` or `{ok: false, error}`. The text is trimmed, at most 32 characters,
+  without control, zero-width or bidi characters; an empty text clears it. An owned
+  deck is written by `PUT /locations`; when Decks does not have it yet, or kf.c does
+  not answer, the item is `waiting` and the waiting loop writes the text of the copy.
+  The copy is sent too (kf.c writes a clone text or the text of a claimed deck from
+  it). A text that the layout reads as a slot (`c1 24`) counts as taken.
 
 ### A new deck is done when Decks has it (T-294)
 

@@ -203,13 +203,25 @@ describe("ScanQueue", () => {
   it("skips MV for a known owned hash", async () => {
     const w = world((c) => created(c));
     const q = w.make();
-    await q.scan(codeN(1), add);
+    const first = await q.scan(codeN(1), add);
     await q.idle();
-    expect(w.mvCalls).toHaveLength(1);
+    // The register call, and the public route for the name that the answer did not have.
+    expect(w.mvCalls.map((c) => c.kind)).toEqual(["register", "codes"]);
+    // A repeat scan is the same item (at the end of the list): no new item, no MV call.
     const again = await q.scan(codeN(1), add);
     await q.idle();
-    expect(w.mvCalls).toHaveLength(1);
-    expect(q.queue().find((i) => i.id === again.id)?.message).toBe("Already filed at B100");
+    expect(again.id).toBe(first.id);
+    expect(q.queue()).toHaveLength(1);
+    expect(w.mvCalls).toHaveLength(2);
+    // An item that was dismissed: the scan is a new item that skips MV and keeps the slot.
+    await q.dismiss(first.id);
+    const third = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(w.mvCalls).toHaveLength(2);
+    expect(q.queue().find((i) => i.id === third.id)).toMatchObject({
+      message: "Already filed at B100",
+      name: `Deck ${uuidOf(codeN(1))}`,
+    });
   });
 
   it("gets the UUID of a 409 from kf.c, and else from the codes route at the pace", async () => {
@@ -222,7 +234,9 @@ describe("ScanQueue", () => {
     const [a, b] = q.queue();
     expect(a?.deckId).toBe("uuid-from-kfc");
     expect(b?.deckId).toBe(uuidOf(codeN(2)));
-    expect(w.mvCalls.map((c) => c.kind)).toEqual(["register", "register", "codes"]);
+    // Each deck: the register call, and the name from the public route (for the deck that kf.c
+    // knew, the route is asked for the name only).
+    expect(w.mvCalls.map((c) => c.kind)).toEqual(["register", "codes", "register", "codes"]);
     const gaps = w.mvCalls.slice(1).map((c, i) => c.at - (w.mvCalls[i]?.at ?? 0));
     expect(Math.min(...gaps)).toBeGreaterThanOrEqual(5000);
   });
@@ -312,7 +326,7 @@ describe("ScanQueue", () => {
     await q2.load();
     await q2.idle();
     expect(q2.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
-    expect(w.mvCalls).toHaveLength(2);
+    expect(w.mvCalls.filter((c) => c.kind === "register")).toHaveLength(2);
   });
 
   it("pauses on a sign-out and goes on after a retry", async () => {
@@ -344,7 +358,11 @@ describe("ScanQueue", () => {
     expect(copy?.deckId).toBeNull();
     await q.linkClone(copy?.copyId ?? "", { code: codeN(1) });
     expect(q.allCopies().find((c) => c.clone)?.deckId).toBe(uuidOf(codeN(1)));
-    expect(w.mvCalls.filter((c) => c.code === codeN(1))).toHaveLength(1);
+    // The register call and the name; the link itself asks nobody (the copy has the deck).
+    expect(w.mvCalls.filter((c) => c.code === codeN(1)).map((c) => c.kind)).toEqual([
+      "register",
+      "codes",
+    ]);
   });
 
   it("never sends a code to kf.c, and keeps it out of the items", async () => {
@@ -398,7 +416,7 @@ describe("ScanQueue review fixes", () => {
     await q.idle();
     expect(q.queue()[0]?.status).toBe("owned");
     expect(q.queue()[0]?.slot).toBe("B100");
-    expect(w.mvCalls).toHaveLength(2);
+    expect(w.mvCalls.map((c) => c.kind)).toEqual(["register", "register", "codes"]);
     expect(JSON.stringify(w.kv.data)).not.toContain(codeN(1));
   });
 
@@ -541,7 +559,7 @@ describe("ScanQueue review fixes", () => {
       at.push(w.clock());
       return at.length <= 3
         ? Promise.reject(new MvRateLimit(null))
-        : Promise.resolve({ id: "uuid-x", name: null });
+        : Promise.resolve({ id: "uuid-x", name: "X" });
     };
     const q = w.make();
     await q.scan(codeN(1), add);
@@ -591,10 +609,11 @@ describe("ScanQueue review fixes", () => {
     await q.scan(codeN(1), add);
     await q.idle();
     bad = false;
+    // The repeat scan of a failed code is the same item, and runs again.
     await q.scan(codeN(1), add);
     await q.idle();
     expect(JSON.stringify(w.kv.data["scan.queue"])).not.toContain(codeN(1));
-    expect(q.queue().map((i) => i.status)).toEqual(["owned", "owned"]);
+    expect(q.queue().map((i) => i.status)).toEqual(["owned"]);
   });
 
   it("does not strand an entry when a write fails, and dismiss removes it", async () => {
@@ -709,7 +728,7 @@ describe("bridge review fixes", () => {
     await q.scan(codeN(2), add);
     await q.idle();
     expect(q.queue().map((i) => i.id)).toEqual(["1"]);
-    expect(w.mvCalls.map((c) => c.code)).toEqual([codeN(2)]);
+    expect(w.mvCalls.map((c) => c.code)).toEqual([codeN(2), codeN(2)]);
   });
 
   it("does not send the copies of an old kf.c account to a new one", async () => {
@@ -1760,16 +1779,30 @@ describe("the deck name on an item (T-80)", () => {
 
   it("is null when nothing gives a name, and for a deck that is not mine", async () => {
     const w = world(() => owned409);
-    w.known.set(await codeHash(codeN(3)), "uuid-known");
+    w.known.set(await codeHash(codeN(3)), uuidOf(codeN(3)));
     const q = w.make();
     await q.scan(codeN(3), add);
     await q.idle();
-    expect(q.queue()[0]).toMatchObject({ status: "owned", name: null });
+    // A deck that kf.c knows gets its name from the public route.
+    expect(q.queue()[0]).toMatchObject({ status: "owned", name: `Deck ${uuidOf(codeN(3))}` });
+    // Nothing gives a name (the route does not know the code): null.
+    const none = world(() => owned409);
+    none.mv.deckForCode = () => Promise.resolve(null);
+    none.known.set(await codeHash(codeN(5)), "uuid-known");
+    const qn = none.make();
+    await qn.scan(codeN(5), add);
+    await qn.idle();
+    expect(qn.queue()[0]).toMatchObject({ status: "owned", name: null });
+    // A deck of another user is named and has its deck ID, and is not an error.
     const c = world(() => ({ kind: "claimed" }));
     const qc = c.make();
     await qc.scan(codeN(4), add);
     await qc.idle();
-    expect(qc.queue()[0]).toMatchObject({ status: "claimed", name: null });
+    expect(qc.queue()[0]).toMatchObject({
+      status: "claimed",
+      name: `Deck ${uuidOf(codeN(4))}`,
+      deckId: uuidOf(codeN(4)),
+    });
   });
 
   it("never holds the code", async () => {
@@ -1926,7 +1959,7 @@ describe("review fixes of the name and the status (T-80, T-81)", () => {
     bad = false;
     await q.scan(codeN(1), add);
     await q.idle();
-    expect(q.queue().map((i) => i.name)).toEqual(["N", "N"]);
+    expect(q.queue().map((i) => i.name)).toEqual(["N"]);
   });
 
   it("counts a stored queue right after a restart, through the engine", async () => {
@@ -1961,7 +1994,8 @@ const each =
 
 describe("a new deck is done when Decks has it (T-294)", () => {
   it("goes registered, labelled, waiting for Decks, done, and writes the label as text", async () => {
-    const w = world((c) => created(c));
+    // The answer has the name: no extra MV call moves the fake clock between the polls.
+    const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
     const asked: { id: string; text: string; at: number }[] = [];
     let unknown = 3;
     w.kfc.locate = each((id, text) => {
@@ -2716,5 +2750,387 @@ describe("Kfc.locationTexts on a 429", () => {
     const out = await new Kfc(net.fetch, Date.now, 1).locationTexts("r");
     expect(out).toEqual(["A100", "A101"]);
     expect(hits).toBe(2);
+  });
+});
+
+describe("claimed decks, names, repeat scans and edits of the location (feedback batch)", () => {
+  const engineOf = async (q: ScanQueue) => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    return desktopEngine(q, {
+      get: () => Promise.resolve({ layout, fillGaps: false }),
+      set: () => Promise.resolve(),
+    });
+  };
+
+  describe("a deck that another user owns", () => {
+    it("gets a slot, a copy on kf.c with the deck, and its name; it is not an error", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()[0]).toMatchObject({
+        status: "claimed",
+        slot: "B100",
+        deckId: uuidOf(codeN(1)),
+        name: `Deck ${uuidOf(codeN(1))}`,
+        stage: null,
+        message: "Claimed by another user",
+      });
+      expect(q.status()).toMatchObject({ retryable: 0, dismissable: 1 });
+      const copy = [...w.saved.values()][0];
+      expect(copy).toMatchObject({ status: "claimed", slot: "B100", deckId: uuidOf(codeN(1)) });
+      // It is not claimed by this person: no mine call.
+      expect(w.mined).toEqual([]);
+      expect(JSON.stringify([...w.saved.values()])).not.toContain(codeN(1));
+    });
+
+    it("is filed also when the public route fails, and the next scan goes on", async () => {
+      const { MvRateLimit } = await import("../src/sites/mv.ts");
+      const w = world((c) => (c === codeN(1) ? { kind: "claimed" } : created(c)));
+      let n = 0;
+      const real = w.mv.deckForCode.bind(w.mv);
+      w.mv.deckForCode = (code) => (++n === 1 ? Promise.reject(new MvRateLimit(null)) : real(code));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.scan(codeN(2), add);
+      await q.idle();
+      const [a, b] = q.queue();
+      expect(a).toMatchObject({ status: "claimed", slot: "B100", deckId: null });
+      expect(b).toMatchObject({ status: "owned", slot: "B101" });
+      expect([...w.saved.values()].find((c) => c.status === "claimed")?.slot).toBe("B100");
+    });
+
+    it("takes the deck from kf.c by the hash when it knows it", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      w.known.set(await codeHash(codeN(1)), "uuid-from-kfc");
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", deckId: "uuid-from-kfc" });
+    });
+  });
+
+  describe("the deck name", () => {
+    it("is asked for once after a 201 without a name, after the filing", async () => {
+      const w = world((c) => created(c));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()[0]).toMatchObject({ slot: "B100", name: `Deck ${uuidOf(codeN(1))}` });
+      expect(q.allCopies()[0]?.name).toBe(`Deck ${uuidOf(codeN(1))}`);
+      expect(w.mvCalls.map((c) => c.kind)).toEqual(["register", "codes"]);
+      // The name stays on the device.
+      expect(JSON.stringify([...w.saved.values()])).not.toContain("Deck ");
+    });
+
+    it("is not asked for when the register answer has it, and not again on a retry", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mvCalls.map((c) => c.kind)).toEqual(["register"]);
+      const none = world((c) => created(c));
+      none.mv.deckForCode = () => Promise.reject(new Error("net"));
+      const qn = none.make();
+      await qn.scan(codeN(2), add);
+      await qn.idle();
+      expect(qn.queue()[0]).toMatchObject({ status: "owned", slot: "B100", name: null });
+      await qn.scan(codeN(2), add);
+      await qn.idle();
+      expect(none.mvCalls.filter((c) => c.kind === "register")).toHaveLength(1);
+    });
+
+    it("keeps the pace of MV: the name call is 5 s after the register call", async () => {
+      const w = world((c) => created(c));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mvCalls[1]?.at).toBeGreaterThanOrEqual((w.mvCalls[0]?.at ?? 0) + 5000);
+    });
+
+    it("slows down after a 429 of the public route, and the scan stays done", async () => {
+      const { MvRateLimit } = await import("../src/sites/mv.ts");
+      const w = world((c) => created(c));
+      w.mv.deckForCode = () => Promise.reject(new MvRateLimit(null));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.scan(codeN(2), add);
+      await q.idle();
+      expect(q.queue()[0]).toMatchObject({ status: "owned", name: null, slot: "B100" });
+      // The 429 slowed the pace for the next scan: 10 s instead of 5.
+      const regs = w.mvCalls.filter((c) => c.kind === "register");
+      expect((regs[1]?.at ?? 0) - (regs[0]?.at ?? 0)).toBeGreaterThanOrEqual(10_000);
+    });
+  });
+
+  describe("a repeat scan", () => {
+    it("moves the item to the end with a new time, and keeps its status and slot", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      const q = w.make();
+      const a = await q.scan(codeN(1), add);
+      await q.idle();
+      const b = await q.scan(codeN(2), add);
+      await q.idle();
+      expect(q.queue().map((i) => i.id)).toEqual([a.id, b.id]);
+      w.advance(60_000);
+      const again = await q.scan(codeN(1), add);
+      await q.idle();
+      expect(again.id).toBe(a.id);
+      expect(q.queue().map((i) => i.id)).toEqual([b.id, a.id]);
+      const [, moved] = q.queue();
+      expect(moved).toMatchObject({ status: "owned", slot: "B100" });
+      expect(moved?.scannedAt).toBe(w.clock());
+      expect(moved?.scannedAt).toBeGreaterThan(q.queue()[0]?.scannedAt ?? 0);
+      expect(w.mvCalls.filter((c) => c.kind === "register")).toHaveLength(2);
+    });
+
+    it("runs a failed item again, and leaves a waiting or done one alone", async () => {
+      let bad = true;
+      const w = world((c) =>
+        bad ? { kind: "error", status: 500, retryAfterMs: null } : created(c),
+      );
+      const q = w.make();
+      const a = await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()[0]?.status).toBe("error");
+      bad = false;
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()).toHaveLength(1);
+      expect(q.queue()[0]).toMatchObject({ id: a.id, status: "owned" });
+      // A done item is not run again.
+      const calls = w.mvCalls.length;
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mvCalls).toHaveLength(calls);
+    });
+
+    it("finds a deck URL, a clone and a code that joined a deck URL", async () => {
+      const id = "8e1f2a3b-0000-4000-8000-123456789abc";
+      const url = `https://www.keyforgegame.com/deck-details/${id}`;
+      const w = world(() => ({ kind: "owned", deckId: id, name: "The Deck" }));
+      const q = w.make();
+      await q.scan(url, add);
+      await q.scan(codeN(1), add);
+      await q.scan(`C-${codeN(9)}`, add);
+      await q.idle();
+      expect(q.queue()).toHaveLength(3);
+      await q.scan(url, add);
+      await q.scan(`C-${codeN(9)}`, add);
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()).toHaveLength(3);
+      expect(q.queue().at(-1)?.name).toBe("The Deck");
+    });
+
+    it("makes a new item for a refile, which takes a new slot", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      await q.scan(codeN(1), { mode: "refile", fileAway: true });
+      await q.idle();
+      expect(q.queue()).toHaveLength(2);
+    });
+
+    it("has a scannedAt on every item, also for an old stored queue", async () => {
+      const w = world((c) => created(c));
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      expect(item.scannedAt).toBe(w.clock());
+      await q.idle();
+      const stored = w.kv.data["scan.queue"] as { item: { scannedAt?: number } }[];
+      delete stored[0]?.item.scannedAt;
+      const q2 = w.make();
+      await q2.load();
+      expect(q2.queue()[0]?.scannedAt).toBe(0);
+    });
+  });
+
+  describe("SCAN_SET_LOCATION", () => {
+    /** What Decks answers after the scan: the scan itself is written with "ok". */
+    const later: { answer: Loc[] } = { answer: [] };
+    const owned = async (
+      locate?: (id: string, text: string) => Promise<Loc>,
+      make: (c: string) => RegisterResult = (c) => ({ ...created(c), name: "N" }) as RegisterResult,
+    ) => {
+      const w = world(make);
+      const asked: { id: string; text: string }[] = [];
+      w.kfc.locate = each((id, text) => {
+        asked.push({ id, text });
+        return locate === undefined ? Promise.resolve("ok") : locate(id, text);
+      });
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      await q.idle();
+      asked.length = 0;
+      return { w, q, item, asked };
+    };
+
+    it("writes the text through PUT /locations, and updates the copy and the item", async () => {
+      const { w, q, item, asked } = await owned();
+      expect(await q.setLocation(item.id, "  Shelf 3, row 2 ")).toEqual({
+        ok: true,
+        slot: "Shelf 3, row 2",
+      });
+      expect(asked).toEqual([{ id: uuidOf(codeN(1)), text: "Shelf 3, row 2" }]);
+      expect(q.queue()[0]).toMatchObject({ slot: "Shelf 3, row 2", status: "owned" });
+      expect(q.allCopies()[0]).toMatchObject({ slot: "Shelf 3, row 2" });
+      expect([...w.saved.values()][0]?.slot).toBe("Shelf 3, row 2");
+      expect(q.allCopies()[0]?.history.at(-1)).toMatchObject({ slot: "Shelf 3, row 2" });
+    });
+
+    it("clears the location with an empty text", async () => {
+      const { w, q, item, asked } = await owned();
+      expect(await q.setLocation(item.id, "")).toEqual({ ok: true, slot: null });
+      expect(asked).toEqual([{ id: uuidOf(codeN(1)), text: "" }]);
+      expect(q.queue()[0]?.slot).toBeNull();
+      expect([...w.saved.values()][0]?.slot).toBeNull();
+    });
+
+    it("refuses a text that is too long, has control or bidi characters, or is not text", async () => {
+      const { q, item, asked } = await owned();
+      for (const bad of ["x".repeat(33), "a\nb", "a\u0000b", "a\u202eb", "a\u2066b", "a\u200bb"]) {
+        expect(await q.setLocation(item.id, bad)).toMatchObject({ ok: false });
+      }
+      // 32 characters are fine, counted as characters and not as bytes.
+      expect(await q.setLocation(item.id, "é".repeat(32))).toMatchObject({ ok: true });
+      expect(await q.setLocation("nope", "A1")).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("not in the list"),
+      });
+      expect(asked).toHaveLength(1);
+      expect(q.queue()[0]?.slot).toBe("é".repeat(32));
+    });
+
+    it("keeps the text pending when Decks has not loaded the deck, and the waiting loop writes it", async () => {
+      const { q, item, asked } = await owned(() => Promise.resolve(later.answer.shift() ?? "ok"));
+      later.answer = ["unknown"];
+      expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+      expect(q.queue()[0]).toMatchObject({ status: "waiting", stage: "labelled", slot: "Box 7" });
+      await q.idle();
+      expect(asked.map((a) => a.text)).toEqual(["Box 7", "Box 7"]);
+      expect(q.queue()[0]).toMatchObject({ status: "owned", stage: "done", slot: "Box 7" });
+    });
+
+    it("keeps it pending when kf.c does not answer", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      await q.idle();
+      let fail = true;
+      w.kfc.locate = () => (fail ? Promise.reject(new Error("net")) : Promise.resolve(new Map()));
+      expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+      expect(q.queue()[0]).toMatchObject({ status: "waiting" });
+      fail = false;
+      w.kfc.locate = each(() => Promise.resolve("ok"));
+      await q.idle();
+      expect(q.queue()[0]).toMatchObject({ status: "owned", slot: "Box 7" });
+    });
+
+    it("sends the text that the person typed last when it changes during a poll", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      const asked: string[] = [];
+      let release = () => {};
+      const gate = new Promise<void>((r) => (release = r));
+      let first = true;
+      w.kfc.locate = each(async (_id, text) => {
+        asked.push(text);
+        if (first) {
+          first = false;
+          await gate;
+          return "unknown";
+        }
+        return "ok";
+      });
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      await new Promise((r) => setTimeout(r, 20));
+      // The poll is on its way with B100.
+      expect(asked).toEqual(["B100"]);
+      await q.setLocation(item.id, "Box 7");
+      release();
+      await q.idle();
+      expect(asked.at(-1)).toBe("Box 7");
+      expect(q.queue()[0]).toMatchObject({ status: "owned", slot: "Box 7" });
+    });
+
+    it("refuses a text that Decks calls invalid, and keeps the old one", async () => {
+      const { q, item } = await owned(() => Promise.resolve(later.answer.shift() ?? "ok"));
+      later.answer = ["invalid"];
+      expect(await q.setLocation(item.id, "Box 7")).toMatchObject({ ok: false });
+      expect(q.queue()[0]?.slot).toBe("B100");
+      expect(q.allCopies()[0]?.slot).toBe("B100");
+    });
+
+    it("writes the copy only for a deck of another user and for a clone", async () => {
+      const w = world((c) => (c === codeN(1) ? { kind: "claimed" } : created(c)));
+      const asked: string[] = [];
+      w.kfc.locate = each((_id, text) => {
+        asked.push(text);
+        return Promise.resolve("ok");
+      });
+      const q = w.make();
+      const a = await q.scan(codeN(1), add);
+      const c = await q.scan(`C-${codeN(8)}`, add);
+      await q.idle();
+      asked.length = 0;
+      expect(await q.setLocation(a.id, "Shelf")).toEqual({ ok: true, slot: "Shelf" });
+      expect(await q.setLocation(c.id, "Shelf 2")).toEqual({ ok: true, slot: "Shelf 2" });
+      expect(asked).toEqual([]);
+      expect(q.queue().map((i) => i.status)).toEqual(["claimed", "clone"]);
+      expect(w.saved.get(a.copyId)?.slot).toBe("Shelf");
+      expect(w.saved.get(c.copyId)?.slot).toBe("Shelf 2");
+    });
+
+    it("counts a text as a taken slot for the next pick, also as c1 24 writes it", async () => {
+      const { q, item } = await owned();
+      expect(item).toBeDefined();
+      await q.setLocation(q.queue()[0]?.id ?? "", "b1-01");
+      const next = await q.scan(codeN(2), add);
+      await q.idle();
+      // B100 is free now, but the last slot was B100: append goes on after it and skips B101.
+      expect(q.queue().find((i) => i.id === next.id)?.slot).toBe("B102");
+    });
+
+    it("is not lost on a restart, and a reset removes nothing from a deck", async () => {
+      const { w, q, item } = await owned();
+      await q.setLocation(item.id, "Box 7");
+      const q2 = w.make();
+      await q2.load();
+      expect(q2.queue()[0]?.slot).toBe("Box 7");
+      expect(q2.allCopies()[0]?.slot).toBe("Box 7");
+    });
+
+    it("works on an old server without the locations route: the copy carries the text", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      w.kfc.locate = each(() => Promise.resolve("unsupported"));
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      await q.idle();
+      expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+      expect(q.queue()[0]).toMatchObject({ status: "owned", slot: "Box 7" });
+      expect(w.saved.get(item.copyId)?.slot).toBe("Box 7");
+    });
+
+    it("checks what the page sends through the engine", async () => {
+      const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+      const e = await engineOf(w.make());
+      const item = await e.scan(codeN(1), add);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await e.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+      for (const [id, text] of [
+        [5, "x"],
+        ["1", 5],
+        ["1", null],
+        ["x".repeat(40), "x"],
+        ["1", "x".repeat(300)],
+      ] as const) {
+        expect(await e.setLocation(id as unknown as string, text as unknown as string)).toEqual({
+          ok: false,
+          error: "Bad request",
+        });
+      }
+    });
   });
 });

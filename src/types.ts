@@ -125,6 +125,7 @@ export type Request =
   | { type: "SCAN_RETRY_ALL" }
   | { type: "SCAN_DISMISS"; id: string }
   | { type: "SCAN_DISMISS_ALL" }
+  | { type: "SCAN_SET_LOCATION"; id: unknown; text: unknown }
   | { type: "SCAN_STATUS" }
   | { type: "SCAN_REFRESH_ACCOUNT" }
   | { type: "SCAN_SETTINGS"; settings?: unknown }
