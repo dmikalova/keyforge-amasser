@@ -26,6 +26,8 @@ export interface RecordStatus {
   invalid: number;
   /** Pushes that wait for the next run (the cap of a run, a 429, a lost sign-in). */
   deferred: number;
+  /** The decks that several MV accounts list: skipped, because their owner is not sure. */
+  shared: number;
   /** The person turned the note sync on (on keyforge.cards). */
   syncNotes: boolean;
   /** The list of MV had no casual field on the pages of the run: nothing was sent. */
@@ -47,6 +49,7 @@ export const emptyRecord = (): RecordStatus => ({
   unknown: 0,
   invalid: 0,
   deferred: 0,
+  shared: 0,
   syncNotes: false,
   unavailable: false,
   unsupported: false,
@@ -99,9 +102,11 @@ const pacedWrites = async (
   const out = { pushed: 0, deferred: 0, error: "" };
   let wait = env.pace.mvWrite;
   let writes = 0;
+  // MV busy ends all the writes of the run; a refused sign-in ends only that account's writes.
   let stopped = false;
+  const signedOut = new Set<string>();
   for (const job of jobs) {
-    if (stopped || writes >= env.pace.pushes) {
+    if (stopped || signedOut.has(job.account.id) || writes >= env.pace.pushes) {
       out.deferred++;
       continue;
     }
@@ -117,7 +122,7 @@ const pacedWrites = async (
           await env.mvAuthFailed(job.account);
           out.error = "Sign in to Master Vault again";
           out.deferred++;
-          stopped = true;
+          signedOut.add(job.account.id);
           break;
         }
         if (e instanceof HttpError && e.status === 429) {
@@ -152,9 +157,11 @@ export const sendScores = async (
   env: RecordEnv,
   sources: ScoreSource[],
   unavailable: boolean,
+  shared = 0,
 ): Promise<RecordStatus> => {
   const st = emptyRecord();
   st.at = env.now();
+  st.shared = shared;
   st.decks = sources.length;
   // The settings are read at the start of each record sync, even when there is nothing to send.
   const settings = await env.kfc.syncSettings(env.kfcToken);
@@ -265,6 +272,8 @@ export interface NotesStatus {
   unknown: number;
   invalid: number;
   deferred: number;
+  /** The decks that several MV accounts list: skipped. */
+  shared: number;
   /** The person did not turn the note sync on (on keyforge.cards): nothing was read. */
   off: boolean;
   unsupported: boolean;
@@ -282,6 +291,7 @@ export const emptyNotes = (): NotesStatus => ({
   unknown: 0,
   invalid: 0,
   deferred: 0,
+  shared: 0,
   off: false,
   unsupported: false,
   error: "",
@@ -301,23 +311,24 @@ export interface NoteDeck {
 export const sendNotes = async (
   env: RecordEnv,
   decks: NoteDeck[],
-): Promise<{ status: NotesStatus; taken: number }> => {
+): Promise<{ status: NotesStatus; taken: number; halt: boolean }> => {
   const st = emptyNotes();
   st.at = env.now();
   const settings = await env.kfc.syncSettings(env.kfcToken);
   if (settings === null) {
     st.unsupported = true;
-    return { status: st, taken: 0 };
+    return { status: st, taken: 0, halt: true };
   }
   st.mode = settings.conflictMode;
   if (!settings.syncNotes) {
     st.off = true;
-    return { status: st, taken: 0 };
+    return { status: st, taken: 0, halt: true };
   }
   const have = new Map<string, { src: NoteDeck; id: string | null; text: string }>();
   let taken = 0;
   let wait = env.pace.mvWrite;
   let stopped = false;
+  let busy = false;
   for (const d of decks) {
     if (stopped) {
       break;
@@ -345,6 +356,7 @@ export const sendNotes = async (
           if (tries + 1 >= writeTries) {
             st.error = "Master Vault is busy: the rest waits for the next run";
             stopped = true;
+            busy = true;
             break;
           }
           continue;
@@ -442,7 +454,7 @@ export const sendNotes = async (
       st.error === "" ? "info" : "warn",
     );
   }
-  return { status: st, taken };
+  return { status: st, taken, halt: busy || st.off || st.unsupported };
 };
 
 /** AddNotes adds the counts of two MV note runs (two accounts of one sync). */
@@ -457,6 +469,7 @@ export const addNotes = (a: NotesStatus, b: NotesStatus): NotesStatus => ({
   unknown: a.unknown + b.unknown,
   invalid: a.invalid + b.invalid,
   deferred: a.deferred + b.deferred,
+  shared: a.shared + b.shared,
   off: a.off || b.off,
   unsupported: a.unsupported || b.unsupported,
   error: a.error === "" ? b.error : a.error,
@@ -507,6 +520,12 @@ export const describeRecord = (st: RecordStatus | null, notes: NotesStatus | nul
     if (st.deferred > 0) {
       lines.push(`${st.deferred} to write to Master Vault at the next sync.`);
     }
+    if (st.shared > 0) {
+      lines.push(
+        `${plural(st.shared, "deck is", "decks are")} in more than one Master Vault account ` +
+          "and was skipped: the owner of the scores is not sure.",
+      );
+    }
   }
   if (st !== null && st.error !== "") {
     lines.push(st.error + ".");
@@ -525,6 +544,12 @@ export const describeRecord = (st: RecordStatus | null, notes: NotesStatus | nul
         (notes.kept > 0 ? `, ${plural(notes.kept, "conflict", "conflicts")} kept` : "") +
         ".",
     );
+    if (notes.shared > 0) {
+      lines.push(
+        `${plural(notes.shared, "deck is", "decks are")} in more than one Master Vault account ` +
+          "and was skipped.",
+      );
+    }
     if (notes.error !== "") {
       lines.push(notes.error + ".");
     }

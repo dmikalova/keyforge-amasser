@@ -205,6 +205,8 @@ export class Engine {
   private accolades = new Map<string, number>();
   /** The casual record of the decks that the running sync read, and the account that listed them. */
   private casual = new Map<string, ScoreSource>();
+  /** The MV accounts that listed each deck in this run (a deck of two accounts has no sure owner). */
+  private listed = new Map<string, Set<string>>();
   /** Whether a list page of the running sync had a casual field. */
   private casualSeen = false;
   /** What the record step read of the note switch in this run (read again before any note call). */
@@ -369,6 +371,7 @@ export class Engine {
     this.resyncKfc = false;
     this.accolades = new Map();
     this.casual = new Map();
+    this.listed = new Map();
     this.casualSeen = false;
     this.notesOn = false;
     this.readPages = new Set();
@@ -606,8 +609,18 @@ export class Engine {
           this.lastPage.set(a.id, page);
         }
         this.casualSeen ||= r.casualSeen;
+        for (const id of r.ids) {
+          const owners = this.listed.get(id) ?? new Set<string>();
+          owners.add(a.id);
+          this.listed.set(id, owners);
+        }
         for (const [id, score] of r.casual) {
-          this.casual.set(id, { deckId: id, score, account: { id: a.id, token: a.token } });
+          // Keyed by account and deck: two accounts never overwrite each other's numbers.
+          this.casual.set(`${a.id}\n${id}`, {
+            deckId: id,
+            score,
+            account: { id: a.id, token: a.token },
+          });
         }
         return r;
       } catch (e) {
@@ -1203,15 +1216,24 @@ export class Engine {
     for (const a of mvs) {
       await this.each(a, signal, () => this.recordWalk(a, signal));
     }
-    // Only the decks of accounts that are still in use.
-    const ok = new Set(mvs.filter((x) => !x.signedOut).map((x) => x.id));
-    const sources = [...this.casual.values()].filter((x) => ok.has(x.account.id));
+    // Only the decks of accounts that are still signed in (read again: a sign-out updates the
+    // store, not the objects above), and not a deck that several accounts list.
+    const live = new Set(
+      (await store.accounts("mv"))
+        .filter((x) => !x.signedOut && !settings.off.includes(accountKey(x)))
+        .map((x) => x.id),
+    );
+    const shared = await this.sharedDecks();
+    const mine = [...this.casual.values()].filter((x) => live.has(x.account.id));
+    const sources = mine.filter((x) => !shared.has(x.deckId));
+    const skipped = new Set(mine.filter((x) => shared.has(x.deckId)).map((x) => x.deckId)).size;
     await this.each(ka, signal, async () => {
       try {
         const st = await sendScores(
           this.recordEnv(ka.token, "record", signal),
           sources,
           !this.casualSeen && this.readPages.size > 0,
+          skipped,
         );
         this.notesOn = st.syncNotes;
         await store.setMeta(recordKey, st);
@@ -1227,6 +1249,31 @@ export class Engine {
         throw e;
       }
     });
+  }
+
+  /**
+   * SharedDecks returns the decks that more than one MV account lists, by the stored decks of
+   * every account and the lists of this run. Such a deck has no sure owner for a record or a
+   * note, so neither is sent or written.
+   */
+  private async sharedDecks(): Promise<Set<string>> {
+    const owners = new Map<string, Set<string>>();
+    const add = (deck: string, account: string): void => {
+      const set = owners.get(deck) ?? new Set<string>();
+      set.add(account);
+      owners.set(deck, set);
+    };
+    for (const a of await this.d.store.accounts("mv")) {
+      for (const id of await this.d.store.mvDecks(a.id)) {
+        add(id, a.id);
+      }
+    }
+    for (const [deck, accounts] of this.listed) {
+      for (const account of accounts) {
+        add(deck, account);
+      }
+    }
+    return new Set([...owners].filter(([, set]) => set.size > 1).map(([deck]) => deck));
   }
 
   private recordEnv(kfcToken: string, step: string, signal: AbortSignal): RecordEnv {
@@ -1267,16 +1314,24 @@ export class Engine {
     const mvs = (await store.accounts("mv")).filter(
       (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
     );
+    const shared = await this.sharedDecks();
     await this.each(ka, signal, async () => {
       const env = this.recordEnv(ka.token, "notes", signal);
       let total: NotesStatus | null = null;
       let left = this.p.noteReads;
+      const skippedIds = new Set<string>();
       for (const a of mvs) {
         if (left <= 0) {
           break;
         }
         const key = `notes.cursor.${a.id}`;
-        const ids = await store.mvDecks(a.id);
+        const all = await store.mvDecks(a.id);
+        const ids = all.filter((id) => !shared.has(id));
+        for (const id of all) {
+          if (shared.has(id)) {
+            skippedIds.add(id);
+          }
+        }
         if (ids.length === 0) {
           continue;
         }
@@ -1290,11 +1345,13 @@ export class Engine {
         left -= Math.max(r.taken, 1);
         await store.setMeta(key, (from + r.taken) % ids.length);
         total = total === null ? r.status : addNotes(total, r.status);
-        if (r.status.off || r.status.unsupported || r.status.error !== "") {
+        // A sign-out of one account does not stop the others; busy, off and old server do.
+        if (r.halt) {
           break;
         }
       }
       if (total !== null) {
+        total.shared = skippedIds.size;
         await store.setMeta(mvNotesKey, total);
       }
     });
