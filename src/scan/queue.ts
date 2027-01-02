@@ -138,13 +138,18 @@ export interface Copy {
 /** The part of the MV client that the queue uses. */
 export interface MvScan {
   register(token: string, code: string): Promise<RegisterResult>;
-  deckForCode(code: string): Promise<DeckRef | null>;
+  /** The public codes route; with a token the second try, as the user. */
+  deckForCode(code: string, signal?: AbortSignal, token?: string): Promise<DeckRef | null>;
+  /** The name of a deck by its ID (GET /api/decks/v2/<id>/, as the user). Absent: not asked. */
+  deckName?(token: string, deckId: string): Promise<string | null>;
 }
 
 /** The part of the kf.c client that the queue uses. None of it gets a code. */
 export interface KfcScan {
   /** The deck ID of a hash in the copies of this user, or null. */
   lookup(hash: string): Promise<string | null>;
+  /** The name that kf.c has for a deck of the user, or null. Absent: not asked. */
+  deckName?(deckId: string): Promise<string | null>;
   mine(ids: string[]): Promise<void>;
   copies(signal?: AbortSignal): Promise<Copy[]>;
   saveCopy(c: Copy, signal?: AbortSignal): Promise<void>;
@@ -204,6 +209,8 @@ interface Entry {
   named?: boolean;
   /** Another user owns the deck on MV: it is marked as mine on kf.c, and ends as "claimed". */
   claimed?: boolean;
+  /** The name lookups after the first one: the name was not found yet (at most maxNameTries). */
+  nameTries?: number;
   /** The deck ID that kf.c was not told is mine yet (a failure of kf.c): the waiting loop tries again. */
   minePending?: string;
 }
@@ -213,6 +220,11 @@ interface Entry {
  * polls (about 20 minutes).
  */
 export const decksWait = { base: 5_000, factor: 1.3, max: 60_000, tries: 27 } as const;
+
+/** The later tries for the name of a deck: at most 6, 30 s apart, then doubled up to 5 min. */
+const maxNameTries = 6;
+const nameWait = 30_000;
+const nameWaitMax = 300_000;
 
 /** A deck that waits for Decks: a claimed deck keeps its status while it waits. */
 const isWaiting = (x: { wait?: unknown; item: { status: ItemStatus } }): boolean =>
@@ -356,6 +368,7 @@ export class ScanQueue {
       this.pacer.lastMv = Math.max(this.pacer.lastMv, this.state.lastMv);
       await this.placeWaiting();
       this.kick();
+      this.kickNames();
       // A deck that waited for Decks when the worker stopped goes on waiting.
       this.kickWait();
     })();
@@ -499,8 +512,8 @@ export class ScanQueue {
 
   /** Idle resolves when the queue has nothing to do now. */
   async idle(): Promise<void> {
-    while (this.loop !== null || this.waiter !== null) {
-      await Promise.all([this.loop, this.waiter]);
+    while (this.loop !== null || this.waiter !== null || this.namer !== null) {
+      await Promise.all([this.loop, this.waiter, this.namer]);
     }
   }
 
@@ -895,6 +908,14 @@ export class ScanQueue {
     if (e.item.status === "error" && e.code === null && e.waited !== true && code !== null) {
       // A failed scan that dropped its code: the new scan has it.
       e.code = code;
+    }
+    // The row shows that the deck is claimed: a repeat scan does not say it again.
+    if (e.item.status === "claimed" && e.item.message === "Claimed by another user") {
+      e.item.message = "";
+    }
+    if (e.item.name === null) {
+      e.nameTries = 0;
+      this.kickNames();
     }
     const retry = this.retryable(e);
     if (retry) {
@@ -1734,8 +1755,11 @@ export class ScanQueue {
     await this.save();
     try {
       if (e.code === null) {
-        // A deck URL: file only.
+        // A deck URL: file only. The name comes from kf.c or MV, by the deck ID.
         await this.finish(e, "filed", e.deckId);
+        if (e.deckId !== null) {
+          await this.addName(e, null, e.deckId);
+        }
         return true;
       }
       const code = e.code;
@@ -1767,15 +1791,21 @@ export class ScanQueue {
           // Another user owns the deck, and it still gets its location: the public route tells
           // the deck, and the copy with the slot goes to kf.c like any other.
           const pub = await this.publicDeck(h, code);
+          // The first scan says so; a later scan of the same deck does not say it again.
+          const again = this.byHash(h)?.status === "claimed";
           await this.finish(
             e,
             "claimed",
             pub.id,
-            "Claimed by another user",
+            again ? "" : "Claimed by another user",
             pub.name,
             true,
             pub.verified,
           );
+          e.named = true;
+          if (pub.id !== null && pub.name === null) {
+            await this.addName(e, null, pub.id);
+          }
         } else if (r.kind === "invalid") {
           this.fast();
           await this.finish(e, "invalid", null, "Master Vault does not know this code");
@@ -1794,14 +1824,19 @@ export class ScanQueue {
           return true;
         }
       }
-      // kf.c may know the UUID of the hash, or the codes route tells.
-      // The codes route also gives the name. A deck that kf.c knows costs no MV call: no name then.
-      let deckId = await this.d.kfc.lookup(h);
+      // MV took the code earlier (a 409 has no deck ID). Ask, in this order: a copy of this code
+      // that knows its deck, kf.c by the hash, the public codes route (it gives the name too),
+      // and the codes route as the user. The error stays only when none of them knows the deck.
+      let deckId: string | null =
+        known !== undefined && known.status !== "claimed" ? known.deckId : null;
       let name: string | null = deckName(known?.name);
+      deckId ??= await this.d.kfc.lookup(h);
       if (deckId === null) {
-        const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
+        let ref = await this.mvCall(() => this.d.mv.deckForCode(code));
+        ref ??= await this.mvCall(() => this.d.mv.deckForCode(code, undefined, token));
         deckId = ref?.id ?? null;
         name = deckName(ref?.name) ?? name;
+        e.named = true;
       }
       this.fast();
       if (deckId === null) {
@@ -1878,38 +1913,118 @@ export class ScanQueue {
   }
 
   /**
-   * AddName gives a filed scan its name when it has none: the public codes route, once for each
-   * scan, at the shared MV pace, after the filing (a failure changes nothing else). The name stays
-   * on this device.
+   * AddName gives a scan its name when it has none, in this order: the public codes route (once
+   * for each scan, and only while the code is at hand), the name of kf.c, and the deck of MV by
+   * its ID as the user. All at the shared MV pace, after the filing (a failure changes nothing
+   * else). A name that is not found is asked again later (nameLoop). The name stays on this
+   * device.
    */
-  private async addName(e: Entry, code: string, deckId: string): Promise<void> {
-    if (e.item.name !== null || e.named === true) {
+  private async addName(e: Entry, code: string | null, deckId: string): Promise<void> {
+    if (e.item.name !== null) {
       return;
     }
-    e.named = true;
-    try {
-      const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
-      this.fast();
-      const name =
-        ref !== null && ref.id.toLowerCase() === deckId.toLowerCase() ? deckName(ref.name) : null;
-      if (name === null) {
-        return;
-      }
-      const copy = this.copies.get(e.copyId);
-      if (copy !== undefined) {
-        copy.name = name;
-      }
-      for (const x of this.entries) {
-        if (x === e || (x.copyId === e.copyId && x.item.name === null)) {
-          x.item.name = name;
+    const copyName = deckName(this.copies.get(e.copyId)?.name);
+    let name = copyName;
+    let asked = false;
+    if (name === null && code !== null && e.named !== true) {
+      e.named = true;
+      asked = true;
+      try {
+        const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
+        this.fast();
+        name =
+          ref !== null && ref.id.toLowerCase() === deckId.toLowerCase() ? deckName(ref.name) : null;
+      } catch (err) {
+        if (err instanceof MvRateLimit) {
+          this.slow(err.retryAfterMs);
         }
       }
-    } catch (err) {
-      if (err instanceof MvRateLimit) {
-        this.slow(err.retryAfterMs);
+    }
+    if (name === null && this.d.kfc.deckName !== undefined) {
+      asked = true;
+      try {
+        name = deckName(await this.d.kfc.deckName(deckId));
+      } catch {
+        // kf.c did not answer: the next step and the later tries go on.
       }
     }
+    if (name === null && this.d.mv.deckName !== undefined) {
+      try {
+        const token = await this.d.token();
+        if (token !== null) {
+          asked = true;
+          const mvName = this.d.mv.deckName.bind(this.d.mv);
+          name = deckName(await this.mvCall(() => mvName(token, deckId)));
+          this.fast();
+        }
+      } catch (err) {
+        if (err instanceof MvRateLimit) {
+          this.slow(err.retryAfterMs);
+        }
+      }
+    }
+    if (name !== null) {
+      this.setName(e, name);
+    } else if (asked) {
+      this.kickNames();
+    }
     await this.save();
+  }
+
+  private setName(e: Entry, name: string): void {
+    const copy = this.copies.get(e.copyId);
+    if (copy !== undefined) {
+      copy.name = name;
+    }
+    for (const x of this.entries) {
+      if (x === e || (x.copyId === e.copyId && x.item.name === null)) {
+        x.item.name = name;
+      }
+    }
+  }
+
+  /** An item that the name loop asks for: a deck that is known, and no name yet. */
+  private needsName(e: Entry): boolean {
+    return (
+      e.item.name === null &&
+      e.item.deckId !== null &&
+      (e.nameTries ?? 0) < maxNameTries &&
+      e.item.status !== "error" &&
+      e.item.status !== "invalid" &&
+      e.item.status !== "queued" &&
+      e.item.status !== "working" &&
+      (this.d.kfc.deckName !== undefined || this.d.mv.deckName !== undefined)
+    );
+  }
+
+  /** The loop that asks again for the names that were not found, 30 s and then longer apart. */
+  private namer: Promise<void> | null = null;
+
+  private kickNames(): void {
+    if (this.namer !== null || !this.entries.some((x) => this.needsName(x))) {
+      return;
+    }
+    this.namer = this.nameLoop()
+      .catch(() => undefined)
+      .finally(() => {
+        this.namer = null;
+      });
+  }
+
+  private async nameLoop(): Promise<void> {
+    for (;;) {
+      const e = this.entries.find((x) => this.needsName(x));
+      if (e === undefined || e.item.deckId === null) {
+        return;
+      }
+      const tries = e.nameTries ?? 0;
+      await this.d.sleep(Math.min(nameWait * 2 ** tries, nameWaitMax));
+      if (!this.entries.includes(e) || !this.needsName(e)) {
+        continue;
+      }
+      e.nameTries = tries + 1;
+      await this.addName(e, null, e.item.deckId);
+    }
   }
 
   // A step that MV answered well: back to the normal wait.

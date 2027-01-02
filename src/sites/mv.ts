@@ -252,6 +252,37 @@ export class Mv {
    * (POST /api/decks/v2/). A 401 or 403 throws AuthError. No other failure
    * throws, and no result or error holds the code.
    */
+  /**
+   * DeckName reads the name of a deck by its ID with the user's token (GET /api/decks/v2/<id>/).
+   * Null when the deck has no readable name or MV does not know it. A 401 or 403 throws AuthError;
+   * a 429 throws MvRateLimit; another failure throws Error.
+   */
+  async deckName(token: string, deckId: string, signal?: AbortSignal): Promise<string | null> {
+    const url = `${mvBase}/api/decks/v2/${encodeURIComponent(deckId)}/`;
+    let r: Response;
+    try {
+      r = await this.f(url, this.init(token, signal));
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      throw new Error("MV deck lookup failed");
+    }
+    if (r.status === 401 || r.status === 403) {
+      throw new AuthError(r.status, url, null);
+    }
+    if (r.status === 404) {
+      return null;
+    }
+    if (r.status === 429) {
+      throw new MvRateLimit(retryAfter(r));
+    }
+    if (!r.ok) {
+      throw new Error(`MV deck lookup failed: HTTP ${r.status}`);
+    }
+    return deckName(obj(obj(await r.json().catch(() => null))["data"])["name"]);
+  }
+
   async register(token: string, code: string, signal?: AbortSignal): Promise<RegisterResult> {
     const url = `${mvBase}/api/decks/v2/`;
     let r: Response;
@@ -285,9 +316,12 @@ export class Mv {
     if (r.status === 409) {
       // The status comes from the detail text (ADR 0001). An unknown text is
       // an error, so that the queue retries it.
-      const detail = str(obj(await r.json().catch(() => null))["detail"]).toLowerCase();
+      const body = obj(await r.json().catch(() => null));
+      const detail = str(body["detail"]).toLowerCase();
       if (detail.includes("already in your collection")) {
-        return { kind: "owned", deckId: null };
+        // A body that names the deck (not seen so far) saves the lookups.
+        const id = str(obj(body["data"])["id"]) || str(body["id"]) || str(body["deck"]);
+        return { kind: "owned", deckId: id === "" ? null : id };
       }
       if (detail.includes("claimed by another user")) {
         return { kind: "claimed" };
@@ -311,14 +345,17 @@ export class Mv {
   }
 
   /** DeckForCode is deckIdForCode with the name of the deck. */
-  async deckForCode(code: string, signal?: AbortSignal): Promise<DeckRef | null> {
+  async deckForCode(code: string, signal?: AbortSignal, token?: string): Promise<DeckRef | null> {
     let r: Response;
     try {
       r = await this.f(
         `${mvBase}/api/decks/codes/${encodeURIComponent(code)}/`,
-        // No token and no cookies: the route is public, like the Archivist calls it,
-        // so the call is not tied to an account.
-        { credentials: "omit", headers: { accept: "application/json" }, signal: signal ?? null },
+        // Without a token: no token and no cookies, the route is public, like the Archivist calls
+        // it, so the call is not tied to an account. With a token (a second try for a deck of the
+        // user) the call is the user's own.
+        token === undefined
+          ? { credentials: "omit", headers: { accept: "application/json" }, signal: signal ?? null }
+          : this.init(token, signal),
       );
     } catch (err) {
       if (signal?.aborted) {
