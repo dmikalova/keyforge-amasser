@@ -9,9 +9,16 @@
  * deleted when the deck is found, and when the job ends or is cancelled or
  * reset, in any state. A code is never logged or returned: the status holds
  * counts, the deck names (public) and the Location texts.
+ *
+ * A row that has a code also gets a copy on kf.c: the hash of the code, the
+ * deck, and the Location text as its slot. A later scan of that code is then
+ * known without Master Vault. The hash is stored (it cannot give the code
+ * back); the code is not. A copy is a favour: when kf.c refuses it or is slow,
+ * the texts still go, and the job says that some copies are missing.
  */
 import { AuthError, HttpError } from "../http.ts";
-import { mvPace } from "../scan/queue.ts";
+import { codeHash, parseScan } from "../scan/code.ts";
+import { type Copy, mvPace } from "../scan/queue.ts";
 import { type LocateResult, type LocationItem, locKey } from "../sites/kfc.ts";
 import { type DeckRef, deckName, MvRateLimit } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
@@ -48,6 +55,9 @@ const putGapMs = 1_000;
 /** The most requests that one import makes (a 429 and a retry count too). */
 const maxRequests = 1_000;
 
+/** The copy writes of one import (each a request, at least a second apart). */
+const maxCopyRequests = 1_500;
+
 /** The resolved codes that wait in memory before the job is stored again. */
 const saveEvery = 25;
 
@@ -64,6 +74,10 @@ interface Item {
   k?: number;
   /** The deck name of the file, for the list (at most 60 characters). */
   n: string;
+  /** The hash of the deck code (a clone's own code), for the copy on kf.c. Not the code. */
+  h?: string;
+  /** True once the text is written: only the copy is left. */
+  w?: true;
 }
 
 export type ImportState = "running" | "done" | "cancelled" | "needs-newer" | "error";
@@ -80,6 +94,10 @@ interface Job {
   skipped: { name: string; location: string; reason: string }[];
   skippedCount: number;
   message: string;
+  /** True once kf.c did not take a copy or the copy budget is spent: no more copies. */
+  copyOff?: true;
+  /** True once kf.c refused a copy. */
+  copyLost?: true;
 }
 
 export interface ImportStatus {
@@ -100,10 +118,16 @@ export interface ImportDeps {
   paced<T>(fn: () => Promise<T>): Promise<T>;
   deckForCode(code: string): Promise<DeckRef | null>;
   locate(items: LocationItem[]): Promise<Map<string, LocateResult>>;
+  /** Keep a copy on kf.c (PUT /api/amasser/copies/{copyId}). */
+  saveCopy(copy: Copy): Promise<void>;
+  /** All the copies that kf.c has of the person: read once for each job, before the first copy. */
+  copies(): Promise<Copy[]>;
   now(): number;
   sleep(ms: number): Promise<void>;
   /** The most requests of one job (default 1000). */
   maxRequests?: number;
+  /** The most copy writes of one job (default 1500). */
+  maxCopyRequests?: number;
 }
 
 const listMax = 200;
@@ -132,6 +156,9 @@ export class ImportQueue {
   private unsaved = 0;
   /** The requests of this job, and the time of the last one. */
   private requests = 0;
+  private copyRequests = 0;
+  /** The copies that kf.c had when the job began to write copies, and the ones it wrote since. */
+  private held: { byId: Map<string, Copy>; byDeck: Map<string, Copy[]> } | null = null;
   private lastPut = Number.NEGATIVE_INFINITY;
   /** The sleeps that a cancel, a reset or a new job ends at once. */
   private naps = new Set<() => void>();
@@ -201,7 +228,7 @@ export class ImportQueue {
     if ("error" in r) {
       return { ok: false, error: r.error };
     }
-    const job = this.make(r.rows, sep);
+    const job = await this.make(r.rows, sep);
     if (JSON.stringify(job).length > maxStored) {
       return {
         ok: false,
@@ -226,12 +253,14 @@ export class ImportQueue {
     this.flushed = Number.NEGATIVE_INFINITY;
     this.unsaved = 0;
     this.requests = 0;
+    this.copyRequests = 0;
+    this.held = null;
     this.wake();
     this.kick();
     return { ok: true, status: this.status() };
   }
 
-  private make(rows: ArchivistRow[], sep: Separator): Job {
+  private async make(rows: ArchivistRow[], sep: Separator): Promise<Job> {
     const job: Job = {
       id: (this.job?.id ?? 0) + 1,
       state: "running",
@@ -284,6 +313,11 @@ export class ImportQueue {
       } else {
         item.c = row.code;
       }
+      // The hash of the code, for the copy. A code that is not a deck code has none.
+      const scan = row.code === "" ? null : parseScan(row.code);
+      if (scan !== null && (scan.kind === "code" || scan.kind === "clone")) {
+        item.h = await codeHash(scan.code);
+      }
       job.items.push(item);
     }
     // The decks that have an ID go first: they need no MV call.
@@ -329,6 +363,11 @@ export class ImportQueue {
     let changed = false;
     const keep: Item[] = [];
     for (const it of job.items) {
+      if (it.w === true) {
+        // The text is written: only a copy was left.
+        changed = true;
+        continue;
+      }
       if (it.c !== undefined) {
         delete it.c;
         changed = true;
@@ -366,6 +405,7 @@ export class ImportQueue {
   async reset(): Promise<void> {
     await this.load();
     this.job = null;
+    this.held = null;
     this.wake();
     await this.d.kv.remove([key]);
   }
@@ -411,13 +451,26 @@ export class ImportQueue {
     while (this.live(job)) {
       if (job.items.length === 0) {
         job.state = "done";
-        job.message = "";
+        job.message =
+          job.copyOff === true || job.copyLost === true
+            ? "Some decks were not saved for a quick lookup on keyforge.cards; their texts are saved"
+            : "";
         await this.save();
         return;
       }
       const lone = job.items.find((x) => x.d === undefined && x.c === undefined);
       if (lone !== undefined) {
         this.drop(job, lone, "No deck code");
+        continue;
+      }
+      // A text that is written but has no copy yet, or a clone that only a copy can write.
+      const copyNow = job.items.find(
+        (x) => x.d !== undefined && (x.w === true || this.byCopy(job, x)),
+      );
+      if (copyNow !== undefined) {
+        if (!(await this.copy(job, copyNow))) {
+          return;
+        }
         continue;
       }
       const ready = job.items.filter((x) => x.d !== undefined);
@@ -499,6 +552,21 @@ export class ImportQueue {
     return false;
   }
 
+  // Wait until a second has passed since the last request. False when the job ended meanwhile.
+  private async gap(job: Job): Promise<boolean> {
+    const gap = this.lastPut + putGapMs - this.d.now();
+    if (gap > 0) {
+      await this.nap(gap);
+    }
+    return this.live(job);
+  }
+
+  // A clone that has a hash is written by its copy: kf.c gives the copy its own clone ordinal and
+  // writes the text. A text written at the ordinal of the file as well would be there twice.
+  private byCopy(job: Job, x: Item): boolean {
+    return x.k !== undefined && x.h !== undefined && job.copyOff !== true;
+  }
+
   // Send the items, at least a second after the last request. The server answers 400 only for the
   // whole body (count, size, JSON): a per-item problem comes as "invalid". So a 400 is split once
   // into halves, and a 400 again stops the job. It returns false when the job stops.
@@ -509,12 +577,8 @@ export class ImportQueue {
   ): Promise<Map<string, LocateResult> | false> {
     let limited = 0;
     for (let fails = 0; this.live(job);) {
-      const gap = this.lastPut + putGapMs - this.d.now();
-      if (gap > 0) {
-        await this.nap(gap);
-        if (!this.live(job)) {
-          return false;
-        }
+      if (!(await this.gap(job))) {
+        return false;
       }
       if (++this.requests > (this.d.maxRequests ?? maxRequests)) {
         await this.stop(job, "error", "Too many requests for one import: start it again");
@@ -559,6 +623,130 @@ export class ImportQueue {
     return false;
   }
 
+  // Keep the copy of a deck on kf.c: the code hash, the deck and the text as the slot. A text that
+  // is written already only needs the copy; a clone is written by it. A failure of the copy does
+  // not stop the job, except a lost sign-in: the copies are switched off and the texts go on.
+  // It returns false when the job stops.
+  private async copy(job: Job, it: Item): Promise<boolean> {
+    if (job.copyOff === true && it.w === true) {
+      // The copies are off: this text is written, and its copy is not tried.
+      job.items = job.items.filter((x) => x !== it);
+      return true;
+    }
+    const clone = it.k !== undefined;
+    const status = clone ? "clone" : "owned";
+    const copy: Copy = {
+      copyId: it.h as string,
+      hash: it.h as string,
+      deckId: it.d as string,
+      slot: it.l,
+      status,
+      clone,
+      history: [{ at: this.d.now(), slot: it.l, status }],
+      dirty: false,
+    };
+    const done = async (outcome: "ok" | "refused" | "off" | "held"): Promise<boolean> => {
+      if (!this.live(job)) {
+        return false;
+      }
+      if (outcome === "off") {
+        job.copyOff = true;
+      } else if (outcome === "refused") {
+        job.copyLost = true;
+      }
+      if (clone && it.w !== true) {
+        // The copy is the write of this clone.
+        if (outcome === "ok") {
+          job.applied++;
+          job.seen[seenKey(it)] = it.i;
+        } else if (outcome === "refused") {
+          this.skip(job, it.n, it.l, "keyforge.cards refused this text or deck ID");
+        } else if (outcome === "held") {
+          this.skip(job, it.n, it.l, "This clone is a copy on keyforge.cards already");
+        }
+      }
+      // A clone of a job whose copies are off stays: it goes by the text route.
+      if (outcome !== "off" || it.w === true) {
+        job.items = job.items.filter((x) => x !== it);
+      }
+      if (++this.unsaved >= saveEvery) {
+        await this.save();
+      }
+      return true;
+    };
+    // What kf.c holds: one read for the job. A copy that exists stays as it is (its history and
+    // name are not replaced), and a deck that has a main copy with another ID (a deck: copy) gets
+    // no second one, slotted or not: kf.c would write the text of both ("A105, Shelf 3") over the
+    // imported text, and a copy without a slot gets one when it is filed later.
+    if (this.held === null) {
+      if (!(await this.gap(job))) {
+        return false;
+      }
+      this.lastPut = this.d.now();
+      try {
+        const all = await this.d.copies();
+        const byId = new Map(all.map((c) => [c.copyId, c]));
+        const byDeck = new Map<string, Copy[]>();
+        for (const c of all) {
+          if (c.deckId !== null) {
+            byDeck.set(c.deckId, [...(byDeck.get(c.deckId) ?? []), c]);
+          }
+        }
+        this.held = { byId, byDeck };
+      } catch (e) {
+        if (e instanceof AuthError) {
+          return this.stop(job, "error", "Sign in to keyforge.cards again");
+        }
+        return done("off");
+      }
+    }
+    const id = it.d as string;
+    const others = this.held.byDeck.get(id) ?? [];
+    if (
+      this.held.byId.has(copy.copyId) ||
+      (!clone && others.some((c) => !c.clone && c.copyId !== copy.copyId))
+    ) {
+      return done("held");
+    }
+    let limited = 0;
+    for (let fails = 0; this.live(job);) {
+      if (!(await this.gap(job))) {
+        return false;
+      }
+      if (++this.copyRequests > (this.d.maxCopyRequests ?? maxCopyRequests)) {
+        return done("off");
+      }
+      this.lastPut = this.d.now();
+      try {
+        await this.d.saveCopy(copy);
+        this.held.byId.set(copy.copyId, copy);
+        this.held.byDeck.set(id, [...others, copy]);
+        return done("ok");
+      } catch (e) {
+        if (e instanceof AuthError) {
+          return this.stop(job, "error", "Sign in to keyforge.cards again");
+        }
+        if (e instanceof HttpError && (e.status === 400 || e.status === 413 || e.status === 422)) {
+          return done("refused");
+        }
+        if (e instanceof HttpError && e.status === 429) {
+          if (++limited >= 3) {
+            return done("off");
+          }
+          await this.nap(
+            Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
+          );
+          continue;
+        }
+        if (++fails >= 3) {
+          return done("off");
+        }
+        await this.nap(10_000 * fails);
+      }
+    }
+    return false;
+  }
+
   // Write the texts. It returns false when the job stops.
   private async write(job: Job, group: Item[]): Promise<boolean> {
     const gone = new Set<Item>();
@@ -573,6 +761,9 @@ export class ImportQueue {
       top.set(seenKey(x), Math.max(top.get(seenKey(x)) ?? -1, x.i));
     }
     const send = group.filter((x) => {
+      if (this.byCopy(job, x)) {
+        return false;
+      }
       // A row that was written already, or a later row of the same batch, moved this deck.
       const later = (job.seen[seenKey(x)] ?? -1) > x.i || (top.get(seenKey(x)) ?? x.i) > x.i;
       if (later) {
@@ -608,9 +799,14 @@ export class ImportQueue {
     for (const x of send) {
       const res = results.get(seenKey(x));
       if (res === "ok") {
-        gone.add(x);
         job.applied++;
         job.seen[seenKey(x)] = x.i;
+        if (x.h !== undefined && job.copyOff !== true) {
+          // Only the copy is left.
+          x.w = true;
+        } else {
+          gone.add(x);
+        }
       } else if (res === "unknown") {
         out(x, "Not in your collection on keyforge.cards");
       } else if (res === "invalid") {

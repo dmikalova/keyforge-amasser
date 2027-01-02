@@ -7,8 +7,10 @@ import {
   nextSlot,
   parseLayout,
   type Pick,
+  canonicalSlot,
   slotOf,
   slots,
+  splitSlot,
   takenFromSlots,
   textToLayout,
 } from "../src/scan/layout.ts";
@@ -555,5 +557,409 @@ describe("review fixes", () => {
     expect(slot(nextSlot(b, filled([], null, taken), "append"))).toBe("A110");
     const clipped = new Map<string, [number, number][]>([["A1", [[50, 80]]]]);
     expect(slot(nextSlot(b, filled([], null, clipped), "append"))).toBe("A200");
+  });
+});
+
+describe("the separator between primary and secondary", () => {
+  const sepSpec = (sep?: string): LayoutSpec => ({
+    v: 2,
+    groups: [
+      {
+        prefix: "X",
+        primary: { kind: "letters", from: "A", to: "B" },
+        secondary: { from: 1, to: 2 },
+        ...(sep === undefined ? {} : { sep }),
+        suffix: "Z",
+        capacity: 100,
+      },
+    ],
+  });
+
+  it("puts sep between the primary and the secondary index", () => {
+    const b = boxesOf(sepSpec("-"));
+    expect(b.map((x) => x.id)).toEqual(["XA-1Z", "XA-2Z", "XB-1Z", "XB-2Z"]);
+    expect(slotOf(b[1] as Box, 7)).toBe("XA-207Z");
+    expect(b[0]?.head).toBe("XA-1");
+  });
+
+  it("reads a layout without sep as before", () => {
+    const b = boxesOf(sepSpec());
+    expect(b.map((x) => x.id)).toEqual(["XA1Z", "XA2Z", "XB1Z", "XB2Z"]);
+    expect(boxesOf(sepSpec("")).map((x) => x.id)).toEqual(b.map((x) => x.id));
+    expect(slotOf(b[0] as Box, 0)).toBe("XA100Z");
+  });
+
+  it("takes a separator of 0 to 3 of A-Z 0-9 . _ -", () => {
+    expect(errorsOf(sepSpec("._-"))).toEqual([]);
+    expect(errorsOf(sepSpec("AB1"))).toEqual([]);
+    for (const bad of ["abcd", "a", "/", " ", "A B", "....", 1]) {
+      expect(errorsOf(sepSpec(bad as string)).map((e) => e.line)).toEqual([1]);
+    }
+  });
+
+  it("refuses a sep on a group without a secondary index", () => {
+    const e = errorsOf({
+      v: 2,
+      groups: [{ primary: { kind: "numbers", from: 1, to: 3 }, sep: "-", capacity: 10 }],
+    });
+    expect(e).toHaveLength(1);
+    expect(e[0]?.message).toContain("secondary");
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [{ primary: { kind: "numbers", from: 1, to: 3 }, sep: "", capacity: 10 }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("uses box IDs with sep in perBox and blocked", () => {
+    const spec = sepSpec("-");
+    (spec.groups[0] as { perBox?: Record<string, number> }).perBox = { "XA-1Z": 60 };
+    spec.blocked = [{ box: "XB-2Z", from: 0, to: 4 }];
+    const b = boxesOf(spec);
+    expect(b[0]?.capacity).toBe(60);
+    expect(nextSlot(b, filled(["XB-199Z"], "XB-199Z"), "append")).toMatchObject({
+      slot: "XB-205Z",
+    });
+    expect(errorsOf({ ...spec, blocked: [{ box: "XA1Z", from: 0, to: 1 }] })).toHaveLength(1);
+  });
+
+  it("finds collisions that the separator makes", () => {
+    // "A" + "-" + "1" + "00" equals the box "A-1" of a number-less group with prefix "A-".
+    const e = errorsOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 1 },
+          sep: "-",
+          capacity: 100,
+        },
+        { prefix: "A-", primary: { kind: "numbers", from: 1, to: 1 }, capacity: 100 },
+      ],
+    });
+    expect(e.map((x) => x.line)).toEqual([2]);
+    // Different separators do not collide.
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [
+          {
+            primary: { kind: "letters", from: "A", to: "A" },
+            secondary: { from: 1, to: 1 },
+            sep: "-",
+            capacity: 100,
+          },
+          {
+            primary: { kind: "letters", from: "A", to: "A" },
+            secondary: { from: 1, to: 1 },
+            sep: ".",
+            capacity: 100,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("makes a new box after the last one with the separator (E-7 after E-6)", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "E", to: "E" },
+          secondary: { from: 1, to: 6 },
+          sep: "-",
+          capacity: 100,
+        },
+      ],
+    });
+    const p = nextSlot(b, filled(["E-699"], "E-699"), "append");
+    expect(slot(p)).toBe("E-700");
+    expect("box" in p && p.box.id).toBe("E-7");
+    expect(splitSlot(b, "E-703")).toEqual({ box: "E-7", pos: 3 });
+    // Without the separator, a person's text still reads the same.
+    expect(splitSlot(b, "E703")).toEqual({ box: "E-7", pos: 3 });
+  });
+
+  it("stays fast at 1000 boxes with a separator", () => {
+    const groups = Array.from({ length: 200 }, (_, i) => ({
+      primary: { kind: "letters" as const, from: "A", to: "E" },
+      secondary: { from: 1, to: 1 },
+      sep: "-",
+      suffix: `${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`,
+      capacity: 10_000,
+    }));
+    const t = performance.now();
+    const l = parseLayout(JSON.stringify({ v: 2, groups }));
+    expect(performance.now() - t).toBeLessThan(200);
+    expect(l.errors).toBeUndefined();
+    expect(l.boxes).toHaveLength(1000);
+    expect(
+      errorsOf({
+        v: 2,
+        groups: [
+          {
+            primary: { kind: "letters", from: "A", to: "Z" },
+            secondary: { from: 1, to: 50 },
+            sep: "-",
+            capacity: 10,
+          },
+        ],
+      })[0]?.message,
+    ).toContain("1000 boxes");
+  });
+});
+
+describe("a primary index without a kind", () => {
+  const one = (primary: unknown) =>
+    parseLayout(JSON.stringify({ v: 2, groups: [{ primary, capacity: 100 }] }));
+
+  it("takes letters from two strings and numbers from two numbers", () => {
+    expect(one({ from: "A", to: "C" }).boxes?.map((b) => b.id)).toEqual(["A", "B", "C"]);
+    const n = one({ from: 1, to: 3, leadingZeros: 2 });
+    expect(n.boxes?.map((b) => b.id)).toEqual(["01", "02", "03"]);
+    expect(n.spec?.groups[0]?.primary.kind).toBe("numbers");
+    expect(one({ from: "A", to: "C" }).spec?.groups[0]?.primary.kind).toBe("letters");
+  });
+
+  it("refuses a range that does not say what it is", () => {
+    for (const p of [{ from: "A", to: 3 }, { from: 1 }, {}, { kind: "roman", from: 1, to: 2 }]) {
+      expect(one(p).errors).toHaveLength(1);
+    }
+    expect(one({ kind: "letters", from: 1, to: 2 }).errors).toHaveLength(1);
+  });
+
+  it("keeps a kind that is given", () => {
+    expect(one({ kind: "letters", from: "A", to: "B" }).boxes).toHaveLength(2);
+  });
+});
+
+describe("a slot that a person wrote", () => {
+  const b = boxesOf(real);
+  const at = (t: string) => splitSlot(b, t);
+
+  it("reads spaces, dashes, underscores, dots and case like the exact slot", () => {
+    for (const t of ["C124", "C1 24", "c1-24", "C1_24", "c1.24", "  C1  24 ", "c 1 _ 24"]) {
+      expect(at(t)).toEqual({ box: "C1", pos: 24 });
+      expect(canonicalSlot(b, t)).toBe("C124");
+    }
+    expect(at("D600")).toEqual({ box: "D6", pos: 0 });
+    expect(at("A159")).toEqual({ box: "A1", pos: 59 });
+  });
+
+  it("does no arithmetic on the digits", () => {
+    expect(at("C1 5")).toBeNull();
+    expect(at("C1 024")).toBeNull();
+    expect(at("C1 100")).toBeNull();
+    // The sleeved box A1 has 60 positions.
+    expect(at("A1 60")).toBeNull();
+    expect(at("A1 07")).toEqual({ box: "A1", pos: 7 });
+  });
+
+  it("ignores free text and what does not fit", () => {
+    for (const t of ["", "shelf", "Box 3", "C1 24 x", "Z9 01", "C1 2x", "x".repeat(100)]) {
+      expect(at(t)).toBeNull();
+    }
+  });
+
+  it("reads a new box after the last one (E7)", () => {
+    expect(at("e 7 03")).toEqual({ box: "E7", pos: 3 });
+  });
+
+  it("finds the slots of prefix, suffix and separator groups", () => {
+    const g = boxesOf({
+      v: 2,
+      groups: [
+        {
+          prefix: "SH-",
+          primary: { kind: "letters", from: "A", to: "B" },
+          secondary: { from: 1, to: 3 },
+          sep: ".",
+          suffix: "-X",
+          capacity: 100,
+        },
+      ],
+    });
+    // The box A.2 has the slots "SH-A.205-X".
+    expect(g.find((x) => x.id === "SH-A.2-X")).toBeDefined();
+    for (const t of ["SH-A.205-X", "sh a 2 05 x", "SHA205X", "sh_a_2_05_x", "SH-A-2 05 X"]) {
+      expect(splitSlot(g, t)).toEqual({ box: "SH-A.2-X", pos: 5 });
+      expect(canonicalSlot(g, t)).toBe("SH-A.205-X");
+    }
+    expect(splitSlot(g, "A2 05")).toBeNull();
+  });
+
+  it("ignores a text that fits more than one box or position", () => {
+    // The box "A-1" and the reserved box "A1" have different exact slots but squash alike.
+    const two = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 1 },
+          sep: "-",
+          capacity: 100,
+        },
+        {
+          prefix: "A",
+          primary: { kind: "numbers", from: 1, to: 1 },
+          suffix: "",
+          capacity: 100,
+          reserved: true,
+        },
+      ],
+    });
+    // Exact slots differ ("A-101" and "A101" are not the same text) but both squash to "A101".
+    expect(splitSlot(two, "A-101")).toEqual({ box: "A-1", pos: 1 });
+    expect(splitSlot(two, "A101")).not.toBeNull();
+    expect(splitSlot(two, "a.1.01")).toBeNull();
+  });
+
+  it("marks the slot as taken for the picker", () => {
+    const taken = takenFromSlots(b, ["C1 24", "c1-25", "D6_00", "nonsense", "C1 24"]);
+    expect(taken.get("C1")).toEqual([[24, 25]]);
+    expect(taken.get("D6")).toEqual([[0, 0]]);
+    const p = nextSlot(b, filled(["C124"], "C124"), "append");
+    expect(slot(p)).toBe("C125");
+  });
+});
+
+describe("a slot that a person wrote: separators only between the parts", () => {
+  const nums = boxesOf({
+    v: 2,
+    groups: [{ primary: { kind: "numbers", from: 1, to: 20 }, capacity: 100 }],
+  });
+  const letters = boxesOf({
+    v: 2,
+    groups: [
+      {
+        primary: { kind: "letters", from: "A", to: "A" },
+        secondary: { from: 1, to: 12 },
+        capacity: 100,
+      },
+    ],
+  });
+
+  it("does not join digits across a space: A10 5 is no slot of A1", () => {
+    expect(splitSlot(letters, "A10 5")).toBeNull();
+    expect(splitSlot(letters, "A1 05")).toEqual({ box: "A1", pos: 5 });
+    expect(splitSlot(letters, "A10 05")).toEqual({ box: "A10", pos: 5 });
+    expect(splitSlot(letters, "A1 0 5")).toBeNull();
+    expect(splitSlot(letters, "A 1 05")).toEqual({ box: "A1", pos: 5 });
+    expect(canonicalSlot(letters, "a-1-05")).toBe("A105");
+    expect(takenFromSlots(letters, ["A10 5"]).size).toBe(0);
+  });
+
+  it("reads number boxes with a gap at the joint only", () => {
+    expect(splitSlot(nums, "12-05")).toEqual({ box: "12", pos: 5 });
+    expect(splitSlot(nums, "1.50")).toEqual({ box: "1", pos: 50 });
+    expect(splitSlot(nums, "1 2 05")).toBeNull();
+    expect(splitSlot(nums, "1.2.05")).toBeNull();
+    expect(splitSlot(nums, "1 5 0")).toBeNull();
+  });
+
+  it("keeps the new box (E7) rule: a gap at the joint, digits together", () => {
+    const e = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "E", to: "E" },
+          secondary: { from: 1, to: 6 },
+          capacity: 100,
+        },
+      ],
+    });
+    expect(splitSlot(e, "e 7 03")).toEqual({ box: "E7", pos: 3 });
+    expect(splitSlot(e, "E7-03")).toEqual({ box: "E7", pos: 3 });
+    expect(splitSlot(e, "E7 0 3")).toBeNull();
+    expect(splitSlot(e, "E70 3")).toBeNull();
+  });
+
+  it("is not much slower than the exact read on 1000 boxes and 20 000 texts", () => {
+    const groups = [
+      {
+        primary: { kind: "letters" as const, from: "A", to: "Y" },
+        secondary: { from: 1, to: 40 },
+        sep: "-",
+        capacity: 100,
+      },
+    ];
+    const big = boxesOf({ v: 2, groups });
+    expect(big).toHaveLength(1000);
+    const texts = Array.from(
+      { length: 20_000 },
+      (_, i) =>
+        `${String.fromCharCode(65 + (i % 25))}-${1 + (i % 40)}${String(i % 100).padStart(2, "0")}`,
+    );
+    const t0 = performance.now();
+    let hits = 0;
+    for (const t of texts) {
+      if (splitSlot(big, t) !== null) {
+        hits++;
+      }
+    }
+    const exact = performance.now() - t0;
+    const loose = texts.map((t) => t.toLowerCase().replace("-", " "));
+    const t1 = performance.now();
+    let hits2 = 0;
+    for (const t of loose) {
+      if (splitSlot(big, t) !== null) {
+        hits2++;
+      }
+    }
+    const tolerant = performance.now() - t1;
+    expect(hits).toBe(20_000);
+    expect(hits2).toBe(20_000);
+    // Each text looks at the few boxes with its head, not at all 1000.
+    expect(exact).toBeLessThan(1000);
+    expect(tolerant).toBeLessThan(1500);
+  });
+});
+
+describe("a typed slot with leading zeros and a prefix", () => {
+  const zeros = boxesOf({
+    v: 2,
+    groups: [{ primary: { kind: "numbers", from: 1, to: 3, leadingZeros: 2 }, capacity: 100 }],
+  });
+
+  it("reads the unpadded number of a padded box, like a new box", () => {
+    expect(splitSlot(zeros, "0105")).toEqual({ box: "01", pos: 5 });
+    expect(splitSlot(zeros, "1 05")).toEqual({ box: "01", pos: 5 });
+    expect(splitSlot(zeros, "01-05")).toEqual({ box: "01", pos: 5 });
+    expect(splitSlot(zeros, "3.99")).toEqual({ box: "03", pos: 99 });
+    // A new box after the last one.
+    expect(splitSlot(zeros, "4 05")).toEqual({ box: "04", pos: 5 });
+    expect(splitSlot(zeros, "04-05")).toEqual({ box: "04", pos: 5 });
+    expect(splitSlot(zeros, "1 0 5")).toBeNull();
+  });
+
+  it("marks such a text as taken, so that the pick does not give its slot", () => {
+    const taken = takenFromSlots(zeros, ["1 05"]);
+    expect(taken.get("01")).toEqual([[5, 5]]);
+    expect(slot(nextSlot(zeros, filled(["0105"], "0104"), "append"))).toBe("0106");
+    expect(canonicalSlot(zeros, "1 05")).toBe("0105");
+  });
+
+  it("reads a secondary index with leading zeros, and a prefix with a separator", () => {
+    const b = boxesOf({
+      v: 2,
+      groups: [
+        {
+          prefix: "K",
+          primary: { kind: "numbers", from: 1, to: 6, leadingZeros: 2 },
+          secondary: { from: 1, to: 6, leadingZeros: 2 },
+          sep: "-",
+          capacity: 100,
+        },
+      ],
+    });
+    expect(b[0]?.id).toBe("K01-01");
+    expect(splitSlot(b, "K 1 1 05")).toEqual({ box: "K01-01", pos: 5 });
+    expect(splitSlot(b, "K01-01-05")).toEqual({ box: "K01-01", pos: 5 });
+    // New boxes after the last one (K06-07): every gap, with and without the zeros.
+    expect(splitSlot(b, "K 6 7 05")).toEqual({ box: "K06-07", pos: 5 });
+    expect(splitSlot(b, "K 6 6 05")).toEqual({ box: "K06-06", pos: 5 });
+    expect(splitSlot(b, "K06-0705")).toEqual({ box: "K06-07", pos: 5 });
+    expect(splitSlot(b, "K 6 7 0 5")).toBeNull();
   });
 });

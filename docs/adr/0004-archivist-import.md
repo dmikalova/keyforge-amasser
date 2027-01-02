@@ -63,3 +63,30 @@ The import does not register decks in MV.
   The user asked jtrussell to add them.
 - If The Archivist changes its columns, the import breaks. Keep a test with
   the header above.
+
+## Amendment 2027-01-02: a copy with the code hash
+
+A row that has a deck code also gets a copy on kf.c
+(`PUT /api/amasser/copies/{hash}`): the hash of the code (the same hash as a
+scan), the deck ID, the status `owned` (`clone` for a clone) and the Location
+text as the slot. A later scan of that code is known by the hash without Master
+Vault. The job stores the hash, never the code; a row with only a deck ID has
+no copy.
+
+- The text goes first (`PUT /locations`), then the copy, so that only decks that
+  kf.c has get a copy. The copy writes the same text again (the main text is
+  the slots of the main copies of the deck: one copy gives the same text).
+- A clone with a code is written by its copy only: kf.c gives a copy its own
+  clone ordinal and writes the clone text. A text at the ordinal of the file as
+  well would be there twice. A clone without a code goes by `PUT /locations`.
+- The copies are a favour. Their requests are at least a second apart and have
+  their own cap (1500 per job). After 3 failures, a 429 three times, or the cap,
+  the job stops making copies, finishes the texts, and says that some decks
+  were not saved for a quick lookup (a clone then goes by the text route). A
+  lost sign-in still stops the job.
+- The job reads the copies of kf.c once. A row gets no copy when the same hash
+  is a copy already (its history and name stay), or when the deck has a main
+  main copy under another ID (a `deck:` copy, slotted or not): a second main copy makes
+  kf.c write both slots as the text ("A105, Shelf 3") over the imported one. A
+  clone whose hash is a copy is skipped and listed. A clone of a deck that has
+  other clone copies still gets its copy; kf.c gives it a free ordinal.

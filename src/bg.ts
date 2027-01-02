@@ -200,6 +200,8 @@ const importQueue = new ImportQueue({
   paced: (fn) => scanQueue.paced(fn),
   deckForCode: (code) => new Mv(f).deckForCode(code),
   locate: async (items) => kfc.locate(await kfcToken(), items),
+  saveCopy: async (c) => kfc.saveCopy(await kfcToken(), c),
+  copies: async () => kfc.copies(await kfcToken()),
   now: Date.now,
   sleep: keepAlive,
 });
@@ -669,6 +671,8 @@ const handle = async (r: Request): Promise<unknown> => {
     case "SCAN_DISMISS":
       await scanEngine.dismiss(r.id);
       return { ok: true };
+    case "SCAN_SET_LOCATION":
+      return scanEngine.setLocation(r.id as string, r.text as string);
     case "SCAN_REFRESH_ACCOUNT":
       return scanEngine.refreshAccount();
     case "SCAN_STATUS":

@@ -12,8 +12,17 @@ import { AuthError, HttpError } from "../http.ts";
 import { locKey } from "../sites/kfc.ts";
 import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
+import { locationProblem } from "../import/archivist.ts";
 import { codeHash, parseScan } from "./code.ts";
-import { type Box, nextSlot, parseLayout, type Pick, splitSlot, type Taken } from "./layout.ts";
+import {
+  type Box,
+  canonicalSlot,
+  nextSlot,
+  parseLayout,
+  type Pick,
+  splitSlot,
+  type Taken,
+} from "./layout.ts";
 
 /** The MV pace: one call each 5 s, doubled on a 429 up to 2 min. */
 export const mvPace = { base: 5_000, max: 120_000, tries429: 8 } as const;
@@ -50,6 +59,8 @@ export interface ScanItem {
   /** Where a new deck is on its way to "done" (null for an item that has no such way). */
   stage: Stage | null;
   message: string;
+  /** When the scan was made (ms). A repeat scan of the same code sets it again and moves the item to the end. */
+  scannedAt: number;
 }
 
 export interface ScanOpts {
@@ -171,6 +182,8 @@ interface Entry {
   wait?: { tries: number; at: number };
   /** The wait for Decks ended without the deck: Retry waits again. */
   waited?: boolean;
+  /** The public route was asked for the name of this scan already: once is enough. */
+  named?: boolean;
 }
 
 /** The polls for a deck that Decks loads: 10 s, doubled up to 5 min, at most 12 polls (about 35 min). */
@@ -291,6 +304,7 @@ export class ScanQueue {
         // A queue stored by an older build has no name.
         e.item.name = deckName(e.item.name);
         e.item.stage ??= null;
+        e.item.scannedAt ??= 0;
         if (e.item.status === "working") {
           e.item.status = "queued";
         }
@@ -536,8 +550,12 @@ export class ScanQueue {
   private async pollBatch(due: Entry[]): Promise<number | null> {
     const gen = this.gen;
     const rows: { e: Entry; deckId: string; slot: string }[] = [];
-    const settle: { e: Entry; result: "ok" | "unknown" | "invalid" | "unsupported" | "error" }[] =
-      [];
+    const settle: {
+      e: Entry;
+      result: "ok" | "unknown" | "invalid" | "unsupported" | "error";
+      /** The text that was sent: a text that changed since is not settled. */
+      sent?: string | null;
+    }[] = [];
     for (const e of due) {
       const slot = this.copies.get(e.copyId)?.slot ?? null;
       if (e.item.deckId === null || slot === null || this.d.kfc.locate === undefined) {
@@ -560,16 +578,24 @@ export class ScanQueue {
       }
       if (limit === null) {
         for (const r of rows) {
-          settle.push({ e: r.e, result: results.get(locKey(r.deckId)) ?? "error" });
+          settle.push({
+            e: r.e,
+            result: results.get(locKey(r.deckId)) ?? "error",
+            sent: r.slot,
+          });
         }
       }
     }
     if (gen !== this.gen) {
       return null;
     }
-    for (const { e, result } of settle) {
+    for (const { e, result, sent } of settle) {
       const w = e.wait;
       if (w === undefined || !this.entries.includes(e) || e.item.status !== "waiting") {
+        continue;
+      }
+      // The person edited the location while the poll was on its way: the next poll sends the new one.
+      if (sent !== undefined && (this.copies.get(e.copyId)?.slot ?? null) !== sent) {
         continue;
       }
       if (result === "ok" || result === "unsupported") {
@@ -674,6 +700,7 @@ export class ScanQueue {
       name: null,
       stage: null,
       message: "",
+      scannedAt: this.d.now(),
     };
     const entry: Entry = {
       copyId: "",
@@ -706,6 +733,19 @@ export class ScanQueue {
     }
     item.copyId = entry.copyId;
     item.clone = entry.clone;
+    // A code that is in the list already moves to the end (the newest), and is not added again. A
+    // refile wants a new slot: it makes its own item.
+    if (opts.mode === "add" || !opts.fileAway) {
+      const again = this.entries.findLast(
+        (x) =>
+          x.item.copyId !== "" &&
+          (x.item.copyId === entry.copyId ||
+            (hash !== null && this.copies.get(x.copyId)?.hash === hash)),
+      );
+      if (again !== undefined) {
+        return this.bump(again, entry.code, opts, hash);
+      }
+    }
     // Store the scan before it waits for its place: a worker that stops keeps it.
     entry.placed = false;
     // This scan places itself: placeWaiting must not place it too.
@@ -744,6 +784,67 @@ export class ScanQueue {
     this.paused = false;
     this.kick();
     return queued;
+  }
+
+  /**
+   * Bump is a repeat scan of a code that has an item: the item goes to the end of the list with
+   * a new time, and keeps its status and slot. It runs again only if it was an error.
+   */
+  private async bump(
+    e: Entry,
+    code: string | null,
+    opts: ScanOpts,
+    hash: string | null,
+  ): Promise<ScanItem> {
+    this.entries = this.entries.filter((x) => x !== e);
+    this.entries.push(e);
+    e.item.scannedAt = this.d.now();
+    // What the copy knows now (a name found by another scan of the deck).
+    const copy = this.copies.get(e.copyId);
+    e.item.name = deckName(copy?.name) ?? e.item.name;
+    e.item.deckId ??= copy?.deckId ?? null;
+    if (e.item.status === "error" && e.code === null && e.waited !== true && code !== null) {
+      // A failed scan that dropped its code: the new scan has it.
+      e.code = code;
+    }
+    const retry = this.retryable(e);
+    if (retry) {
+      this.again(e);
+      this.paused = false;
+    }
+    await this.save();
+    // An item that has no slot (it was scanned without filing, the layout was full, or the person
+    // cleared the text) is filed by this scan: the normal place path, with the checks made again
+    // under the lock.
+    if (opts.fileAway && copy !== undefined && copy.slot === null && e.placed !== false) {
+      e.opts = opts;
+      // Like a new scan: stored as not placed, so that the loop leaves it alone and a restart
+      // places it again, and marked as placing, so that placeWaiting does not place it too.
+      e.placed = false;
+      this.placing.add(e);
+      try {
+        await this.exclusive(async () => {
+          const c = this.copies.get(e.copyId);
+          if (!this.entries.includes(e) || c === undefined || c.slot !== null) {
+            return;
+          }
+          await this.place(e, hash);
+        });
+        this.prune();
+      } catch {
+        // The scan is in the queue and saved: it is no failed scan. Say that it is not filed yet.
+        e.item.message = "Could not file this scan yet: scan it again to retry";
+      } finally {
+        this.placing.delete(e);
+        delete e.placed;
+      }
+      await this.save().catch(() => undefined);
+    }
+    // The loop and the wait always start: the scan may have been queued again by this call.
+    this.paused = false;
+    this.kick();
+    this.kickWait();
+    return { ...e.item };
   }
 
   // Place gives the scan its copy and its slot. A deck that has a slot keeps it
@@ -796,6 +897,11 @@ export class ScanQueue {
       return this.restart(e, copy, hash);
     }
     if (slot === null) {
+      return;
+    }
+    // The MV loop may have joined this copy to another one while the pick waited: the slot
+    // must not go to a copy that kf.c is told to delete.
+    if (this.copies.get(copy.copyId) !== copy) {
       return;
     }
     copy.slot = slot;
@@ -851,16 +957,24 @@ export class ScanQueue {
     }
     const taken = source === null || isTexts(source) ? null : source;
     const used = new Set<string>();
+    const boxes: Box[] = layout.boxes;
+    // A slot that a person typed ("c1 24") is the slot "C124".
+    const addUsed = (slot: string): void => {
+      used.add(slot);
+      const canon = this.canonical(s.layout, boxes, slot);
+      if (canon !== null) {
+        used.add(canon);
+      }
+    };
     for (const c of this.copies.values()) {
       if (c.slot !== null && c !== copy) {
-        used.add(c.slot);
+        addUsed(c.slot);
       }
     }
     // Refile must not give the same slot back.
     if (copy.slot !== null) {
-      used.add(copy.slot);
+      addUsed(copy.slot);
     }
-    const boxes: Box[] = layout.boxes;
     // The texts of kf.c are the taken slots: a text that the layout can split is in use (clones
     // too). Free text and old labels are ignored.
     if (source !== null && isTexts(source)) {
@@ -868,9 +982,10 @@ export class ScanQueue {
       if (source.used?.layout !== s.layout) {
         const slots = new Set<string>();
         for (const t of source.texts) {
-          const text = t.trim();
-          if (text !== "" && splitSlot(boxes, text) !== null) {
-            slots.add(text);
+          // A text that a person wrote ("c1 24") is the slot "C124".
+          const slot = t.trim() === "" ? null : canonicalSlot(boxes, t);
+          if (slot !== null) {
+            slots.add(slot);
           }
         }
         source.used = { layout: s.layout, slots };
@@ -896,6 +1011,22 @@ export class ScanQueue {
       this.state.banner = `Started new box ${pick.box.id}`;
     }
     return pick.slot;
+  }
+
+  /** The canonical slot of each copy slot for the last layout: one split for each slot and layout. */
+  private canon: { layout: string; map: Map<string, string | null> } | null = null;
+
+  private canonical(layout: string, boxes: readonly Box[], slot: string): string | null {
+    if (this.canon?.layout !== layout) {
+      this.canon = { layout, map: new Map() };
+    }
+    const hit = this.canon.map.get(slot);
+    if (hit !== undefined || this.canon.map.has(slot)) {
+      return hit ?? null;
+    }
+    const canon = canonicalSlot(boxes, slot);
+    this.canon.map.set(slot, canon);
+    return canon;
   }
 
   /**
@@ -966,6 +1097,92 @@ export class ScanQueue {
 
   private retryable(e: Entry): boolean {
     return e.item.status === "error" && (e.code !== null || e.waited === true);
+  }
+
+  /**
+   * SetLocation is the edit of a location in the list: the text goes to the copy (its slot), to
+   * the item, and to kf.c. An empty text clears it. A deck that is owned or filed is written by
+   * PUT /locations; when Decks does not have the deck yet, the item waits and the waiting loop
+   * writes it (the poll sends the slot that the copy has then). The copy is sent too, and kf.c
+   * writes its text from the slot: that is the only way for a clone, whose ordinal kf.c keeps, and
+   * for a deck that another user owns.
+   */
+  async setLocation(
+    id: string,
+    text: string,
+  ): Promise<{ ok: true; slot: string | null } | { ok: false; error: string }> {
+    await this.load();
+    const t = text.trim();
+    const problem = t === "" ? null : locationProblem(t);
+    if (problem !== null) {
+      return { ok: false, error: problem };
+    }
+    const e = this.entries.find((x) => x.item.id === id);
+    if (e === undefined) {
+      return { ok: false, error: "This scan is not in the list any more" };
+    }
+    try {
+      return await this.exclusive(async () => {
+        const copy = this.copies.get(e.copyId);
+        if (!this.entries.includes(e) || copy === undefined || e.placed === false) {
+          return { ok: false as const, error: "This scan is not filed yet. Try again in a moment" };
+        }
+        const next = t === "" ? null : t;
+        if (copy.slot === next) {
+          return { ok: true as const, slot: next };
+        }
+        const before = {
+          slot: copy.slot,
+          dirty: copy.dirty,
+          history: copy.history.length,
+          item: e.item.slot,
+        };
+        this.hold(copy.copyId);
+        try {
+          copy.slot = next;
+          copy.history.push({ at: this.d.now(), slot: next, status: copy.status });
+          copy.dirty = true;
+          e.item.slot = next;
+          // The next pick must count the new text as taken.
+          this.takenStale = true;
+          const deckId = copy.deckId ?? e.item.deckId;
+          const loaded = e.item.status === "owned" || e.item.status === "filed";
+          if (deckId !== null && !copy.clone && loaded && this.d.kfc.locate !== undefined) {
+            let result: "ok" | "unknown" | "invalid" | "unsupported" | "error" = "error";
+            try {
+              result =
+                (await this.d.kfc.locate([{ deckId, location: next ?? "" }])).get(locKey(deckId)) ??
+                "error";
+            } catch {
+              result = "error";
+            }
+            if (result === "invalid") {
+              copy.slot = before.slot;
+              copy.dirty = before.dirty;
+              copy.history.length = before.history;
+              e.item.slot = before.item;
+              return { ok: false as const, error: "Decks did not take this location text" };
+            }
+            if (result === "unknown" || result === "error") {
+              // Decks has not loaded the deck, or kf.c did not answer: the waiting loop writes it.
+              e.item.status = "waiting";
+              e.item.stage = "labelled";
+              e.item.message = "Waiting for Decks to load this deck";
+              e.wait = { tries: 0, at: Math.max(this.d.now(), this.nextPoll) };
+              delete e.waited;
+            }
+          }
+          await this.push(copy);
+          await this.save();
+          this.kickWait();
+          return { ok: true as const, slot: next };
+        } finally {
+          this.release(copy.copyId);
+        }
+      });
+    } catch {
+      return { ok: false, error: "Could not save the location. Try again" };
+    }
   }
 
   async retry(id: string): Promise<void> {
@@ -1301,6 +1518,7 @@ export class ScanQueue {
       if (known?.status === "owned" && known.deckId !== null) {
         // The deck is known and owned: no MV call.
         await this.finish(e, "owned", known.deckId, "", known.name ?? null);
+        await this.addName(e, code, known.deckId);
         return true;
       }
       const token = await this.d.token();
@@ -1316,7 +1534,10 @@ export class ScanQueue {
         }
         if (r.kind === "claimed") {
           this.fast();
-          await this.finish(e, "claimed", null, "Claimed by another user");
+          // Another user owns the deck, and it still gets its location: the public route tells
+          // the deck, and the copy with the slot goes to kf.c like any other.
+          const pub = await this.publicDeck(h, code);
+          await this.finish(e, "claimed", pub.id, "Claimed by another user", pub.name);
         } else if (r.kind === "invalid") {
           this.fast();
           await this.finish(e, "invalid", null, "Master Vault does not know this code");
@@ -1325,6 +1546,7 @@ export class ScanQueue {
         } else if (r.deckId !== null) {
           this.fast();
           await this.finish(e, "owned", r.deckId, "", deckName(r.name), true);
+          await this.addName(e, code, r.deckId);
         } else {
           // A 409 has no UUID: remember that MV took the code, and look the deck up.
           e.registered = true;
@@ -1337,17 +1559,18 @@ export class ScanQueue {
       // kf.c may know the UUID of the hash, or the codes route tells.
       // The codes route also gives the name. A deck that kf.c knows costs no MV call: no name then.
       let deckId = await this.d.kfc.lookup(h);
-      let name: string | null = null;
+      let name: string | null = deckName(known?.name);
       if (deckId === null) {
         const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
         deckId = ref?.id ?? null;
-        name = ref?.name ?? null;
+        name = deckName(ref?.name) ?? name;
       }
       this.fast();
       if (deckId === null) {
         await this.finish(e, "error", null, "Registered, but the deck is not known. Retry");
       } else {
         await this.finish(e, "owned", deckId, "", name, true);
+        await this.addName(e, code, deckId);
       }
       return true;
     } catch (err) {
@@ -1368,6 +1591,79 @@ export class ScanQueue {
       // A kf.c or network failure: keep the scan and wait for a retry.
       return this.stop(e, "Could not reach keyforge.cards or Master Vault. Retry");
     }
+  }
+
+  /**
+   * PublicDeck finds the deck and the name of a code without a token: the copy, kf.c (by the
+   * hash), then the public codes route, at the shared MV pace. It never throws: the scan is filed
+   * whatever this finds.
+   */
+  private async publicDeck(
+    h: string,
+    code: string,
+  ): Promise<{ id: string | null; name: string | null }> {
+    const known = this.byHash(h);
+    let id = known?.deckId ?? null;
+    let name = deckName(known?.name);
+    if (id === null) {
+      try {
+        id = await this.d.kfc.lookup(h);
+      } catch {
+        id = null;
+      }
+    }
+    if (id === null || name === null) {
+      try {
+        const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
+        this.fast();
+        if (ref !== null) {
+          id ??= ref.id;
+          if (ref.id.toLowerCase() === id.toLowerCase()) {
+            name ??= deckName(ref.name);
+          }
+        }
+      } catch (err) {
+        if (err instanceof MvRateLimit) {
+          this.slow(err.retryAfterMs);
+        }
+      }
+    }
+    return { id, name };
+  }
+
+  /**
+   * AddName gives a filed scan its name when it has none: the public codes route, once for each
+   * scan, at the shared MV pace, after the filing (a failure changes nothing else). The name stays
+   * on this device.
+   */
+  private async addName(e: Entry, code: string, deckId: string): Promise<void> {
+    if (e.item.name !== null || e.named === true) {
+      return;
+    }
+    e.named = true;
+    try {
+      const ref = await this.mvCall(() => this.d.mv.deckForCode(code));
+      this.fast();
+      const name =
+        ref !== null && ref.id.toLowerCase() === deckId.toLowerCase() ? deckName(ref.name) : null;
+      if (name === null) {
+        return;
+      }
+      const copy = this.copies.get(e.copyId);
+      if (copy !== undefined) {
+        copy.name = name;
+      }
+      for (const x of this.entries) {
+        if (x === e || (x.copyId === e.copyId && x.item.name === null)) {
+          x.item.name = name;
+        }
+      }
+    } catch (err) {
+      if (err instanceof MvRateLimit) {
+        this.slow(err.retryAfterMs);
+      }
+    }
+    await this.save();
   }
 
   // A step that MV answered well: back to the normal wait.

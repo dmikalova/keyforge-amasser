@@ -4,9 +4,11 @@
  * A layout is a list of groups. A group makes boxes from a primary index
  * (letters or numbers) and an optional secondary index (numbers). A slot is
  *
- *     prefix + primary + secondary + position + suffix
+ *     prefix + primary + sep + secondary + position + suffix
  *
- * The position starts at 0 and has the width of capacity - 1, at least 2
+ * `sep` is an optional separator (0 to 3 characters) between the primary and
+ * the secondary index; it is used only by a group that has a secondary. The
+ * position starts at 0 and has the width of capacity - 1, at least 2
  * digits. The layout is stored as JSON (`LayoutSpec`, `v: 2`). The old text
  * format (one line for a box or a range of boxes, a capacity, and a flag)
  * still reads, and `textToLayout` converts it:
@@ -18,6 +20,7 @@
 
 /** A letter index: "A".."E", or "AA".."AZ" (both ends have the same length). */
 export interface LetterRange {
+  /** Optional in the JSON: two strings of capital letters mean letters. */
   kind: "letters";
   from: string;
   to: string;
@@ -25,6 +28,7 @@ export interface LetterRange {
 
 /** A number index. `leadingZeros` is the least width: 2 makes "01". */
 export interface NumberRange {
+  /** Optional in the JSON: two whole numbers mean numbers. */
   kind: "numbers";
   from: number;
   to: number;
@@ -42,6 +46,8 @@ export interface Group {
   prefix?: string;
   primary: LetterRange | NumberRange;
   secondary?: SecondaryRange;
+  /** Between the primary and the secondary index, 0 to 3 of A-Z 0-9 . _ -. */
+  sep?: string;
   suffix?: string;
   /** The decks in a box, 1 to maxCapacity. */
   capacity: number;
@@ -66,9 +72,9 @@ export interface LayoutSpec {
 }
 
 export interface Box {
-  /** The box ID: prefix, primary, secondary and suffix, for example "B2". */
+  /** The box ID: prefix, primary, sep, secondary and suffix, for example "B2" or "A-2". */
   id: string;
-  /** The start of each slot (prefix, primary, secondary) and its end (suffix). */
+  /** The start of each slot (prefix, primary, sep, secondary) and its end (suffix). */
   head: string;
   tail: string;
   capacity: number;
@@ -80,6 +86,8 @@ export interface Box {
   group: number;
   prefix: string;
   suffix: string;
+  /** The separator between primary and secondary ("" if none, or no secondary). */
+  sep: string;
   primary: string;
   primaryNum: number | null;
   primaryPad: number;
@@ -111,6 +119,9 @@ export const maxEntries = 1000;
 
 /** The longest prefix and suffix. */
 export const maxAffix = 8;
+
+/** The longest separator between the primary and the secondary index. */
+export const maxSep = 3;
 
 const affixRe = /^[A-Z0-9._-]*$/;
 
@@ -173,13 +184,99 @@ const posOf = (b: Box, slot: string): number | null => {
   return /^\d+$/.test(d) && Number(d) < b.capacity ? Number(d) : null;
 };
 
+/**
+ * Squash is the key of a text that a person wrote: capitals, without spaces, dashes, underscores
+ * and dots. It only finds the boxes that can match (the head); the match itself is the regex of
+ * the box, which lets a separator stand only between the parts of a slot.
+ */
+const squash = (s: string): string => s.toUpperCase().replace(/[\s\-_.]/gu, "");
+
+/** The longest text that splitSlot reads loosely (a location is up to 32 characters). */
+const maxLoose = 64;
+
+/** Between two parts of a slot a person may write spaces, dots, dashes and underscores. */
+const gap = "[\\s._-]*";
+
+/** LitRe matches a part of a slot: its punctuation is a gap, its letters and digits stay together. */
+const litRe = (lit: string): string =>
+  lit
+    .toUpperCase()
+    .split(/[._-]+/u)
+    .filter((t) => t !== "")
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\-]/gu, "\\$&"))
+    .join(gap);
+
+/** LooseRe is the regex of a slot of a box on the upper-case text: group 1 is the position. */
+const looseRe = (parts: string[], w: number, suffix: string): RegExp => {
+  const lead = parts.filter((p) => p !== "");
+  const tail = litRe(suffix);
+  return new RegExp(
+    `^${lead.map((p) => p + gap).join("")}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
+    "u",
+  );
+};
+
+/** A number index may be typed without its leading zeros ("1 05" for the box 01). */
+const numRe = (n: number): string => `0*${n}`;
+
+const boxRe = (b: Box): RegExp =>
+  looseRe(
+    [
+      litRe(b.prefix),
+      b.primaryNum === null ? litRe(b.primary) : numRe(b.primaryNum),
+      litRe(b.sep),
+      b.secondary === null ? "" : numRe(b.secondary),
+    ],
+    width(b),
+    b.suffix,
+  );
+
+/** The heads that a text of a person can start with: the index numbers with or without zeros. */
+const looseKeys = (b: Box): string[] => {
+  const keys = new Set<string>();
+  const primaries = new Set([b.primary, b.primaryNum === null ? b.primary : String(b.primaryNum)]);
+  const seconds =
+    b.secondary === null
+      ? [null]
+      : [...new Set([pad(b.secondary, b.secondaryPad), String(b.secondary)])];
+  for (const p of primaries) {
+    for (const sec of seconds) {
+      keys.add(squash(`${b.prefix}${p}${sec === null ? "" : `${b.sep}${sec}`}`));
+    }
+  }
+  return [...keys];
+};
+
 const headOf = (b: {
   prefix: string;
   primary: string;
+  sep: string;
   secondary: number | null;
   secondaryPad: number;
 }): string =>
-  `${b.prefix}${b.primary}${b.secondary === null ? "" : pad(b.secondary, b.secondaryPad)}`;
+  `${b.prefix}${b.primary}${b.secondary === null ? "" : `${b.sep}${pad(b.secondary, b.secondaryPad)}`}`;
+
+/**
+ * WithKind fills in the kind of the primary index when it is missing and
+ * obvious: two strings are letters, two numbers are numbers. Anything else
+ * is left for checkGroup to refuse.
+ */
+const withKind = (g: Group): Group => {
+  const p = (g as Partial<Group> | null)?.primary as
+    | { kind?: unknown; from?: unknown; to?: unknown }
+    | null
+    | undefined;
+  if (p === null || typeof p !== "object" || p.kind !== undefined) {
+    return g;
+  }
+  const kind =
+    typeof p.from === "string" && typeof p.to === "string"
+      ? "letters"
+      : typeof p.from === "number" && typeof p.to === "number"
+        ? "numbers"
+        : undefined;
+  return kind === undefined ? g : { ...g, primary: { ...g.primary, kind } as Group["primary"] };
+};
 
 /** Count returns the number of values of a primary index, or 0 if it is not valid. */
 const primaryCount = (p: Group["primary"]): number => {
@@ -198,6 +295,14 @@ const checkGroup = (g: unknown): string | null => {
     const v = o[k];
     if (v !== undefined && (typeof v !== "string" || v.length > maxAffix || !affixRe.test(v))) {
       return `the ${k} is up to ${maxAffix} of A-Z 0-9 . _ -`;
+    }
+  }
+  if (o.sep !== undefined) {
+    if (typeof o.sep !== "string" || o.sep.length > maxSep || !affixRe.test(o.sep)) {
+      return `the sep is up to ${maxSep} of A-Z 0-9 . _ -`;
+    }
+    if (o.sep !== "" && o.secondary === undefined) {
+      return "the sep goes between the primary and the secondary index: the group needs a secondary";
     }
   }
   // The JSON is untrusted: read the fields as unknown values.
@@ -223,7 +328,7 @@ const checkGroup = (g: unknown): string | null => {
       return "leadingZeros is a width from 0 to 6";
     }
   } else {
-    return 'the primary index is "letters" or "numbers"';
+    return 'the primary index is "letters" or "numbers" (or from and to, both letters or both numbers)';
   }
   const s = o.secondary;
   if (s !== undefined) {
@@ -247,6 +352,7 @@ const expand = (g: Group, index: number): Box[] => {
   const out: Box[] = [];
   const prefix = g.prefix ?? "";
   const suffix = g.suffix ?? "";
+  const sep = g.secondary === undefined ? "" : (g.sep ?? "");
   const p = g.primary;
   const n = primaryCount(p);
   for (let i = 0; i < n; i++) {
@@ -261,7 +367,7 @@ const expand = (g: Group, index: number): Box[] => {
     for (let sec = from; sec <= to; sec++) {
       const secondary = g.secondary === undefined ? null : sec;
       const secondaryPad = g.secondary?.leadingZeros ?? 0;
-      const head = headOf({ prefix, primary, secondary, secondaryPad });
+      const head = headOf({ prefix, primary, sep, secondary, secondaryPad });
       out.push({
         id: `${head}${suffix}`,
         head,
@@ -272,6 +378,7 @@ const expand = (g: Group, index: number): Box[] => {
         group: index,
         prefix,
         suffix,
+        sep,
         primary,
         primaryNum,
         primaryPad,
@@ -322,7 +429,10 @@ const collides = (a: Box, b: Box, work: { left: number }): boolean | null => {
  * Compile checks a layout and makes its boxes. An error names the group
  * (the line is the group number, from 1).
  */
-export const compile = (spec: LayoutSpec): Layout => {
+export const compile = (input: LayoutSpec): Layout => {
+  const spec: LayoutSpec = Array.isArray(input.groups)
+    ? { ...input, groups: input.groups.map(withKind) }
+    : input;
   const errors: LineError[] = [];
   const err = (line: number, message: string) => {
     if (!errors.some((e) => e.line === line)) {
@@ -579,14 +689,12 @@ export type Taken = ReadonlyMap<string, readonly (readonly [number, number])[]>;
 export const takenFromSlots = (boxes: readonly Box[], names: Iterable<string>): Taken => {
   const pos = new Map<string, number[]>();
   for (const s of names) {
-    for (const b of boxes) {
-      const p = posOf(b, s);
-      if (p !== null) {
-        const list = pos.get(b.id) ?? [];
-        list.push(p);
-        pos.set(b.id, list);
-        break;
-      }
+    const r = resolve(boxes, s.trim());
+    // Only the boxes of the layout: a new box has no range here.
+    if (r !== null && boxes.includes(r.box)) {
+      const list = pos.get(r.box.id) ?? [];
+      list.push(r.pos);
+      pos.set(r.box.id, list);
     }
   }
   const out = new Map<string, [number, number][]>();
@@ -662,7 +770,7 @@ class Order {
     this.base = this.auto[this.auto.length - 1] as Box;
     this.ids = new Set(layout.map((b) => b.id));
     const b = this.base;
-    this.lead = b.secondary !== null ? `${b.prefix}${b.primary}` : b.prefix;
+    this.lead = b.secondary !== null ? `${b.prefix}${b.primary}${b.sep}` : b.prefix;
     if (b.secondary === null && b.primaryNum === null) {
       this.top = null;
     } else {
@@ -767,6 +875,38 @@ class Order {
     const i = this.indexOfNew(Number(m[1]));
     return i === null ? null : { i, pos: Number(m[2]) };
   }
+
+  /** LocateLoose is locate for a new box, on the upper-case text of a person (gaps at the joints). */
+  locateLoose(text: string): { i: number; pos: number } | null {
+    if (this.top === null) {
+      return null;
+    }
+    const b = this.base;
+    const w = width({ ...b, capacity: b.baseCapacity });
+    // The parts before the new number, each with a gap after it (prefix, primary, sep).
+    const parts =
+      b.secondary !== null
+        ? [
+            litRe(b.prefix),
+            b.primaryNum === null ? litRe(b.primary) : numRe(b.primaryNum),
+            litRe(b.sep),
+          ]
+        : [litRe(b.prefix)];
+    const lead = parts
+      .filter((p) => p !== "")
+      .map((p) => p + gap)
+      .join("");
+    const tail = litRe(b.suffix);
+    const m = new RegExp(
+      `^${lead}(\\d+)${gap}(\\d{${w}})${tail === "" ? "" : gap + tail}${gap}$`,
+      "u",
+    ).exec(text);
+    if (m === null || Number(m[2]) >= b.baseCapacity) {
+      return null;
+    }
+    const i = this.indexOfNew(Number(m[1]));
+    return i === null ? null : { i, pos: Number(m[2]) };
+  }
 }
 
 /**
@@ -859,25 +999,121 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
 };
 
 /**
+ * Resolve finds the box (of the layout, or a new box that the fill order
+ * would make) and the position of a slot. An exact slot comes first. A text
+ * that a person wrote ("c1 24", "C1-24", "C1_24") is read without case,
+ * spaces, dashes, underscores and dots; it must give exactly one box and
+ * position, or it is ignored.
+ */
+interface Matcher {
+  /** The boxes by the length of their head, then by the head: the exact candidates. */
+  exact: Map<number, Map<string, number[]>>;
+  /** The same for the squashed head: the candidates of a text that a person wrote. */
+  loose: Map<number, Map<string, number[]>>;
+  res: (RegExp | undefined)[];
+  order: Order | null;
+}
+
+const index = (
+  boxes: readonly Box[],
+  keys: (b: Box) => string[],
+): Map<number, Map<string, number[]>> => {
+  const out = new Map<number, Map<string, number[]>>();
+  boxes.forEach((b, i) => {
+    for (const k of keys(b)) {
+      const m = out.get(k.length) ?? new Map<string, number[]>();
+      const list = m.get(k) ?? [];
+      if (!list.includes(i)) {
+        list.push(i);
+      }
+      m.set(k, list);
+      out.set(k.length, m);
+    }
+  });
+  return out;
+};
+
+/** One matcher for each layout (by its array): the indexes and the new-box order are made once. */
+const matchers = new WeakMap<readonly Box[], Matcher>();
+
+const matcherOf = (layout: readonly Box[]): Matcher => {
+  let m = matchers.get(layout);
+  if (m === undefined) {
+    m = {
+      exact: index(layout, (b) => [b.head]),
+      loose: index(layout, looseKeys),
+      res: [],
+      order: layout.every((b) => b.reserved) ? null : new Order(layout),
+    };
+    matchers.set(layout, m);
+  }
+  return m;
+};
+
+const candidates = (idx: Map<number, Map<string, number[]>>, text: string): number[] => {
+  const out: number[] = [];
+  for (const [len, heads] of idx) {
+    out.push(...(heads.get(text.slice(0, len)) ?? []));
+  }
+  return out;
+};
+
+const resolve = (layout: readonly Box[], slot: string): { box: Box; pos: number } | null => {
+  const m = matcherOf(layout);
+  let first = -1;
+  let firstPos = 0;
+  for (const i of candidates(m.exact, slot)) {
+    const pos = posOf(layout[i] as Box, slot);
+    if (pos !== null && (first < 0 || i < first)) {
+      first = i;
+      firstPos = pos;
+    }
+  }
+  if (first >= 0) {
+    return { box: layout[first] as Box, pos: firstPos };
+  }
+  const exact = m.order?.locate(slot) ?? null;
+  const exactBox = exact === null ? null : (m.order?.at(exact.i) ?? null);
+  if (exact !== null && exactBox !== null) {
+    return { box: exactBox, pos: exact.pos };
+  }
+  if (slot.length > maxLoose) {
+    return null;
+  }
+  const up = slot.trim().toUpperCase();
+  const found = new Map<string, { box: Box; pos: number }>();
+  for (const i of candidates(m.loose, squash(slot))) {
+    const b = layout[i] as Box;
+    const hit = (m.res[i] ??= boxRe(b)).exec(up);
+    if (hit !== null && Number(hit[1]) < b.capacity) {
+      found.set(`${b.id}#${Number(hit[1])}`, { box: b, pos: Number(hit[1]) });
+    }
+  }
+  const at = m.order?.locateLoose(up) ?? null;
+  const box = at === null ? null : (m.order?.at(at.i) ?? null);
+  if (at !== null && box !== null) {
+    found.set(`${box.id}#${at.pos}`, { box, pos: at.pos });
+  }
+  return found.size === 1 ? ([...found.values()][0] ?? null) : null;
+};
+
+/**
  * SplitSlot returns the box ID and the position of a slot, for a box of the
  * layout or a new box that the fill order would make (E7), or null for a slot
- * that the layout cannot split (free text, an old label).
+ * that the layout cannot split (free text, an old label, a text that fits
+ * more than one box). A text that a person typed or imported ("c1 24") is
+ * read like "C124".
  */
 export const splitSlot = (
   layout: readonly Box[],
   slot: string,
 ): { box: string; pos: number } | null => {
-  for (const b of layout) {
-    const pos = posOf(b, slot);
-    if (pos !== null) {
-      return { box: b.id, pos };
-    }
-  }
-  if (layout.every((b) => b.reserved)) {
-    return null;
-  }
-  const order = new Order(layout);
-  const at = order.locate(slot);
-  const box = at === null ? null : order.at(at.i);
-  return at === null || box === null ? null : { box: box.id, pos: at.pos };
+  const r = resolve(layout, slot);
+  return r === null ? null : { box: r.box.id, pos: r.pos };
+};
+
+/** CanonicalSlot returns the slot in the form that the scanner writes ("c1 24" gives "C124"), or null. */
+export const canonicalSlot = (layout: readonly Box[], text: string): string | null => {
+  const r = resolve(layout, text.trim());
+  return r === null ? null : slotOf(r.box, r.pos);
 };
