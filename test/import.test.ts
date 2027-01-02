@@ -1140,7 +1140,10 @@ describe("the Archivist import", () => {
       expect(q.status()).toMatchObject({ state: "done", skipped: 1 });
       expect(q.status().skippedList[0]?.reason).toContain("clone");
       // The new clone still gets a copy; kf.c gives it a free ordinal.
-      expect(w.copyCalls.map((c) => c.clone).sort()).toEqual([false, true]);
+      expect(w.copyCalls.map((c) => c.clone).sort((a, b) => Number(a) - Number(b))).toEqual([
+        false,
+        true,
+      ]);
     });
 
     it("goes on without copies when kf.c cannot be read, and says so", async () => {
