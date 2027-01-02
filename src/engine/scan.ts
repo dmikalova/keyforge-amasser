@@ -53,68 +53,81 @@ export const desktopEngine = (
   q: ScanQueue,
   settings: { get(): Promise<ScanSettings>; set(s: ScanSettings): Promise<void> },
   account: ScanAccountReader = noAccount,
-): ScanEngine => ({
-  scan: async (t, opts) => {
-    const item = await q.scan(text(t, 2_000), parseOpts(opts));
-    // The queue starts: ask who the cookie is, without holding the scan.
-    void account.refresh().catch(() => undefined);
-    return item;
-  },
-  // A worker that just started has not read its storage: wait for it.
-  queue: async () => {
-    await q.load();
-    return q.queue();
-  },
-  retry: async (id) => q.retry(text(id, 32)),
-  retryAll: () => q.retryAll(),
-  dismissAll: () => q.dismissAll(),
-  dismiss: async (id) => q.dismiss(text(id, 32)),
-  setLocation: async (id, value) => {
-    // The page sends any value: a wrong type or length is a refusal, not a throw.
-    if (
-      typeof id !== "string" ||
-      id.length > 32 ||
-      typeof value !== "string" ||
-      value.length > 200
-    ) {
-      return { ok: false, error: "Bad request" };
-    }
-    return q.setLocation(id, value);
-  },
-  status: async () => {
-    await q.load();
-    return { ...q.status(), ...(await account.get()) };
-  },
-  refreshAccount: () => account.refresh(),
-  linkClone: async (copyId, target) => {
-    // The page sends any value: check it.
-    const to: unknown = target;
-    if (!isObj(to)) {
-      throw new Error("bad request");
-    }
-    return q.linkClone(
-      text(copyId, 80),
-      typeof to["deckId"] === "string"
-        ? { deckId: text(to["deckId"], 64) }
-        : { code: text(to["code"], 200) },
-    );
-  },
-  unlinkedClones: async (): Promise<UnlinkedClone[]> => {
-    await q.load();
-    return q
-      .allCopies()
-      .filter((c) => c.clone && c.deckId === null)
-      .map((c) => ({ copyId: c.copyId, slot: c.slot, status: c.status }));
-  },
-  scanSettings: async (next) => {
-    if (next !== undefined) {
-      await settings.set(parseScanSettings(next, await settings.get()));
-    }
-    // The old page reads fillGaps from the answer: it must see its own choice.
-    const now = await settings.get();
-    return { ...now, fillGaps: now.fill === "lowest" };
-  },
-  assign: () => q.assign(),
-  archivist: () => q.archivist(),
-  onChange: (cb) => q.onChange((s) => cb({ ...s, ...account.peek() })),
-});
+): ScanEngine => {
+  let settingsChain: Promise<void> = Promise.resolve();
+  return {
+    scan: async (t, opts) => {
+      const item = await q.scan(text(t, 2_000), parseOpts(opts));
+      // The queue starts: ask who the cookie is, without holding the scan.
+      void account.refresh().catch(() => undefined);
+      return item;
+    },
+    // A worker that just started has not read its storage: wait for it.
+    queue: async () => {
+      await q.load();
+      return q.queue();
+    },
+    retry: async (id) => q.retry(text(id, 32)),
+    retryAll: () => q.retryAll(),
+    dismissAll: () => q.dismissAll(),
+    dismiss: async (id) => q.dismiss(text(id, 32)),
+    setLocation: async (id, value) => {
+      // The page sends any value: a wrong type or length is a refusal, not a throw.
+      if (
+        typeof id !== "string" ||
+        id.length > 32 ||
+        typeof value !== "string" ||
+        value.length > 200
+      ) {
+        return { ok: false, error: "Bad request" };
+      }
+      return q.setLocation(id, value);
+    },
+    status: async () => {
+      await q.load();
+      return { ...q.status(), ...(await account.get()) };
+    },
+    refreshAccount: () => account.refresh(),
+    linkClone: async (copyId, target) => {
+      // The page sends any value: check it.
+      const to: unknown = target;
+      if (!isObj(to)) {
+        throw new Error("bad request");
+      }
+      return q.linkClone(
+        text(copyId, 80),
+        typeof to["deckId"] === "string"
+          ? { deckId: text(to["deckId"], 64) }
+          : { code: text(to["code"], 200) },
+      );
+    },
+    unlinkedClones: async (): Promise<UnlinkedClone[]> => {
+      await q.load();
+      return q
+        .allCopies()
+        .filter((c) => c.clone && c.deckId === null)
+        .map((c) => ({ copyId: c.copyId, slot: c.slot, status: c.status }));
+    },
+    scanSettings: (next) => {
+      // One read-merge-write at a time: two patches that arrive together both persist. (Only this
+      // handler writes the settings; the queue only reads them.)
+      const run = settingsChain.then(async () => {
+        if (next !== undefined) {
+          await settings.set(parseScanSettings(next, await settings.get()));
+        }
+        // The old page reads fillGaps from the answer: it must see its own choice.
+        const now = await settings.get();
+        return { ...now, fillGaps: now.fill === "lowest" };
+      });
+      // A failed patch does not stop the next one.
+      settingsChain = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+    assign: () => q.assign(),
+    archivist: () => q.archivist(),
+    onChange: (cb) => q.onChange((s) => cb({ ...s, ...account.peek() })),
+  };
+};

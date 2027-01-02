@@ -4111,3 +4111,35 @@ describe("review of round 3: the old page and the settings", () => {
     expect(await q.setLocation(item.id, family)).toEqual({ ok: true, slot: family });
   });
 });
+
+describe("SCAN_SETTINGS patches are serialized (review)", () => {
+  it("keeps both of two patches that arrive together, and a bad one does not stop the next", async () => {
+    const { desktopEngine } = await import("../src/engine/scan.ts");
+    const w = world((c) => created(c));
+    let stored = { ...w.settings };
+    const e = desktopEngine(w.make(), {
+      // A slow store: a read-merge-write without a lock would read the old value twice.
+      get: async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        return { ...stored };
+      },
+      set: async (s) => {
+        await new Promise((r) => setTimeout(r, 5));
+        stored = { ...s };
+      },
+    });
+    const [a, b, bad, c] = await Promise.allSettled([
+      e.scanSettings({ layout: "A1 10" }),
+      e.scanSettings({ enabled: false }),
+      e.scanSettings({ fill: "nope" }),
+      e.scanSettings({ rescan: "assign" }),
+    ]);
+    expect([a.status, b.status, bad.status, c.status]).toEqual([
+      "fulfilled",
+      "fulfilled",
+      "rejected",
+      "fulfilled",
+    ]);
+    expect(stored).toMatchObject({ layout: "A1 10", enabled: false, rescan: "assign" });
+  });
+});
