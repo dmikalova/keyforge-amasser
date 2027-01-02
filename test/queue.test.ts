@@ -3134,3 +3134,36 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
     });
   });
 });
+
+describe("a repeat scan of an item without a slot", () => {
+  it("files it: scan without filing, then with", async () => {
+    const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+    const q = w.make();
+    const a = await q.scan(codeN(1), { mode: "add", fileAway: false });
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBeNull();
+    const again = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(again.id).toBe(a.id);
+    expect(q.queue()).toHaveLength(1);
+    expect(q.queue()[0]?.slot).toBe("B100");
+    expect(q.allCopies()[0]?.slot).toBe("B100");
+    expect([...w.saved.values()][0]?.slot).toBe("B100");
+  });
+
+  it("files it after the person cleared the text, and not twice", async () => {
+    const w = world((c) => ({ ...created(c), name: "N" }) as RegisterResult);
+    const q = w.make();
+    const a = await q.scan(codeN(1), add);
+    await q.idle();
+    await q.setLocation(a.id, "");
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()).toHaveLength(1);
+    expect(q.queue()[0]?.slot).not.toBeNull();
+    const slot = q.queue()[0]?.slot;
+    await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]?.slot).toBe(slot);
+  });
+});

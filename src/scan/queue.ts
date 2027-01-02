@@ -743,7 +743,7 @@ export class ScanQueue {
             (hash !== null && this.copies.get(x.copyId)?.hash === hash)),
       );
       if (again !== undefined) {
-        return this.bump(again, entry.code);
+        return this.bump(again, entry.code, opts, hash);
       }
     }
     // Store the scan before it waits for its place: a worker that stops keeps it.
@@ -790,7 +790,12 @@ export class ScanQueue {
    * Bump is a repeat scan of a code that has an item: the item goes to the end of the list with
    * a new time, and keeps its status and slot. It runs again only if it was an error.
    */
-  private async bump(e: Entry, code: string | null): Promise<ScanItem> {
+  private async bump(
+    e: Entry,
+    code: string | null,
+    opts: ScanOpts,
+    hash: string | null,
+  ): Promise<ScanItem> {
     this.entries = this.entries.filter((x) => x !== e);
     this.entries.push(e);
     e.item.scannedAt = this.d.now();
@@ -808,6 +813,31 @@ export class ScanQueue {
       this.paused = false;
     }
     await this.save();
+    // An item that has no slot (it was scanned without filing, the layout was full, or the person
+    // cleared the text) is filed by this scan: the normal place path, with the checks made again
+    // under the lock.
+    if (opts.fileAway && copy !== undefined && copy.slot === null && e.placed !== false) {
+      e.opts = opts;
+      this.placing.add(e);
+      try {
+        await this.exclusive(async () => {
+          const c = this.copies.get(e.copyId);
+          if (
+            !this.entries.includes(e) ||
+            e.placed === false ||
+            c === undefined ||
+            c.slot !== null
+          ) {
+            return;
+          }
+          await this.place(e, hash);
+        });
+        this.prune();
+        await this.save();
+      } finally {
+        this.placing.delete(e);
+      }
+    }
     if (retry) {
       this.kick();
       this.kickWait();
