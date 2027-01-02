@@ -20,9 +20,15 @@ const account = (p: Partial<Account> & Pick<Account, "site" | "id">): Account =>
 type Casual = Record<string, Record<string, unknown>>;
 
 const setup = async (
-  opts: { ids?: string[]; casual?: Casual; mode?: string; settings404?: boolean } = {},
+  opts: {
+    ids?: string[];
+    casual?: Casual;
+    mode?: string;
+    settings404?: boolean;
+    limits?: { base: number; max: number };
+  } = {},
 ) => {
-  const r = rig();
+  const r = rig(opts.limits);
   const s = defaults();
   s.targets.dok = false;
   s.targets.kfc = true;
@@ -549,5 +555,93 @@ describe("the record walk at the end of the list", () => {
     expect(await r.store.meta<number>("record.cursor.u1")).toBe(5);
     await run(r);
     expect(await r.store.meta<number>("record.cursor.u1")).toBe(6);
+  });
+});
+
+describe("how often the MV record and note steps run", () => {
+  const sync = async (r: ReturnType<typeof rig>, reason: "button" | "alarm" | "scan") => {
+    expect(r.engine.start(reason)).toBe(true);
+    await r.engine.wait();
+  };
+  const listReads = (r: ReturnType<typeof rig>) =>
+    r.net.calls.filter((c) => c.method === "GET" && /\/users\/v2\/u1\/decks\/\?page=/.test(c.url));
+
+  it("never runs after a scan", async () => {
+    const { r } = await setup({ ids: deckIds(60) });
+    await sync(r, "scan");
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(0);
+    expect(puts(r)).toHaveLength(0);
+    expect(await r.store.meta("record.status")).toBeUndefined();
+    // the MV list itself is still read, and the walk reads no extra page
+    expect(listReads(r).map((c) => Number(new URL(c.url).searchParams.get("page")))).toEqual([
+      1, 2, 3,
+    ]);
+  });
+
+  it("runs at most once an hour for a background sync, but always for the button", async () => {
+    const { r } = await setup({ ids: deckIds(60), casual: {} });
+    await sync(r, "alarm");
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+    await sync(r, "alarm");
+    await sync(r, "alarm");
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+    await sync(r, "button");
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(4);
+    // the period has passed
+    await r.store.setMeta("record.last", -2_000_000);
+    await r.store.setMeta("record.notes.last", -2_000_000);
+    await sync(r, "alarm");
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(6);
+  });
+
+  it("keeps each period on its own", async () => {
+    const { r } = await setup({ ids: deckIds(3), casual: {} });
+    await sync(r, "alarm");
+    await r.store.setMeta("record.last", -2_000_000);
+    await sync(r, "alarm");
+    // only the record step was due: one more read of the switch
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(3);
+  });
+});
+
+describe("the shared MV pace in the record sync", () => {
+  it("waits the gap between MV writes and slows the whole pace on a 429", async () => {
+    const { r } = await setup({
+      ids: ["a", "b"],
+      casual: { a: rec(1, 1), b: rec(1, 1) },
+      mode: "kfc",
+      limits: { base: 5_000, max: 120_000 },
+    });
+    r.net.on("PUT", scores, () => ({
+      json: {
+        mode: "kfc",
+        results: [
+          { deckId: "a", result: "push", wins: 2, losses: 2 },
+          { deckId: "b", result: "push", wins: 2, losses: 2 },
+        ],
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ status: 429 }));
+    await run(r);
+    // three tries on the first write: 5 s, then 10 s, then 20 s
+    expect(r.pacer.wait).toBe(40_000);
+    expect(await status(r)).toMatchObject({ pushed: 0, deferred: 2 });
+  });
+
+  it("goes back to the normal wait after a write that MV took", async () => {
+    const { r } = await setup({
+      ids: ["a"],
+      casual: { a: rec(1, 1) },
+      mode: "kfc",
+      limits: { base: 5_000, max: 120_000 },
+    });
+    r.pacer.slow(null);
+    r.net.on("PUT", scores, () => ({
+      json: { mode: "kfc", results: [{ deckId: "a", result: "push", wins: 2, losses: 2 }] },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
+    await run(r);
+    expect(r.pacer.wait).toBe(5_000);
+    expect(await status(r)).toMatchObject({ pushed: 1 });
   });
 });

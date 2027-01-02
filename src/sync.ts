@@ -1,4 +1,5 @@
 import { AuthError, HttpError } from "./http.ts";
+import { type MvPacer } from "./mvpace.ts";
 import { redact } from "./redact.ts";
 import { mergeNote, mergeTags } from "./merge.ts";
 import {
@@ -66,6 +67,8 @@ const recordKey = "record.status";
 /** A list page that fails in this many runs in a row is passed by the record walk. */
 const recordFailTries = 3;
 const mvNotesKey = "record.notes";
+const recordLastKey = "record.last";
+const mvNotesLastKey = "record.notes.last";
 
 /**
  * DokFeaturesKey names what DoK last let the account do. DoK keeps notes and
@@ -91,13 +94,13 @@ export interface Pace {
    * starts. DoK has no edit time, so each notes sync reads all the notes.
    */
   notes: number;
-  /** The time between two MV writes of the record (doubled on a 429 up to mvWriteMax). */
-  mvWrite: number;
-  mvWriteMax: number;
   /** The most MV writes of the record in one run. */
   recordPushes: number;
   /** The most list pages that one run reads beyond the new decks, for the record. */
   recordPages: number;
+  /** The time between two record walks, and between two MV note steps (ms). */
+  record: number;
+  mvNotes: number;
   /** The most MV notes that one run reads (one call each, at the MV pace). */
   noteReads: number;
 }
@@ -112,11 +115,11 @@ export const pace: Pace = {
   stale: 120_000,
   library: 7 * 24 * 3_600_000,
   notes: 3_600_000,
-  mvWrite: 5_000,
-  mvWriteMax: 120_000,
   recordPushes: 50,
   recordPages: 8,
   noteReads: 30,
+  record: 3_600_000,
+  mvNotes: 3_600_000,
 };
 
 export interface Deps {
@@ -136,6 +139,8 @@ export interface Deps {
   report: (errors: LogFields[]) => Promise<void>;
   /** Notify tells the Amasser page about a new status. */
   notify: (s: Status) => void;
+  /** The one MV pace, shared with the scan queue: the record and note calls take their turn at it. */
+  pacer: MvPacer;
 }
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -353,6 +358,15 @@ export class Engine {
    * NotesDue reports whether this sync copies the notes: always for the Sync
    * button and a settings change, else once in each notes period.
    */
+  /** Due tells whether a step that has a period runs now: always for the person's own sync. */
+  private async due(key: string, period: number, reason: SyncReason): Promise<boolean> {
+    if (reason === "button" || reason === "settings") {
+      return true;
+    }
+    const last = await this.d.store.meta<number>(key);
+    return last === undefined || this.d.now() - last >= period;
+  }
+
   private async notesDue(reason: SyncReason): Promise<boolean> {
     if (reason === "button" || reason === "settings") {
       return true;
@@ -459,9 +473,17 @@ export class Engine {
           await this.each(a, signal, () => this.target(t, a, settings, signal));
         }
       }
-      if (only === "") {
-        await this.recordSync(settings, signal);
-        await this.mvNotesSync(settings, signal);
+      // The record walk and the MV note step are slow and use MV a lot: a scan never starts
+      // them, and otherwise each runs at most once in its period unless the person asked.
+      if (only === "" && reason !== "scan") {
+        if (await this.due(recordLastKey, this.p.record, reason)) {
+          await this.recordSync(settings, signal);
+          await store.setMeta(recordLastKey, now());
+        }
+        if (await this.due(mvNotesLastKey, this.p.mvNotes, reason)) {
+          await this.mvNotesSync(settings, signal);
+          await store.setMeta(mvNotesLastKey, now());
+        }
       }
       if (
         (settings.notes.sync || settings.notes.tags) &&
@@ -1285,13 +1307,11 @@ export class Engine {
       kfc: this.d.kfc,
       mv: this.d.mv,
       kfcToken,
-      pace: {
-        mvWrite: this.p.mvWrite,
-        mvWriteMax: this.p.mvWriteMax,
-        pushes: this.p.recordPushes,
-      },
-      now: this.d.now,
-      sleep: (ms) => this.d.sleep(ms, signal),
+      pace: { pushes: this.p.recordPushes },
+      now: () => this.d.now(),
+      turn: () => this.d.pacer.turn(signal),
+      slow: (ms) => this.d.pacer.slow(ms),
+      fast: () => this.d.pacer.fast(),
       say: (text, level) =>
         this.say(text, { site: "mv", step, ...(level === undefined ? {} : { level }) }),
       mvAuthFailed: async (acc) => {
@@ -1433,13 +1453,16 @@ export class Engine {
           page++;
           continue;
         }
-        if (reads > 0) {
-          await this.d.sleep(this.p.mvPage, signal);
-        }
+        // The record walk takes its turn at the one MV pace (the scan queue shares it).
+        await this.d.pacer.turn(signal);
         let r;
         try {
           r = await this.mvPage(a, page, signal);
+          this.d.pacer.fast();
         } catch (e) {
+          if (e instanceof HttpError && e.status === 429) {
+            this.d.pacer.slow(e.retryAfterMs);
+          }
           if (e instanceof HttpError && e.status === 404 && page > 1) {
             // Beyond the end of a list that got shorter.
             this.lastPage.set(a.id, page - 1);

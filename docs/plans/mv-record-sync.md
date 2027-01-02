@@ -85,3 +85,21 @@ only) and `lines` in plain words. When the list had no casual field the first li
 unavailable: Master Vault did not give the casual wins and losses in its deck list, so no scores
 were sent or changed on either site." A failed record sync replaces an old good status with an
 error text, so the page never shows a stale success. Capability: `mv-record-sync`.
+
+## After the review
+
+- **Several MV accounts:** scores are kept by account and deck. A deck that more than one MV
+  account lists (by the stored decks of every account, so across runs, and by this run's lists)
+  is skipped for the scores and the notes, because its owner is not sure. It is counted
+  (`shared`) and said in the status.
+- **Values from the server** are checked like the list (whole number 0..1,000,000) before an
+  MV write; a bad one is `invalid`.
+- **The walk cursor** ends at the last page from the list count; a 404 beyond page 1 is the end;
+  the cursor is saved when a page fails, and a page that fails in three runs is passed.
+- **Status:** every skip (no kf.c, target off, no MV access, no MV account), an off switch and a
+  failed step writes a status with a reason, and the lines show the time of the run.
+- **Load:** a scan-triggered sync never starts the record walk or the MV note step; a background
+  sync runs each at most once an hour (its own period); the button and a settings change always
+  run them. All the MV calls of the record walk, the note reads and the writes take their turn at
+  the one pace (`src/mvpace.ts`) that the scan queue and the import share: one call each 5 s,
+  doubled on a 429 up to 2 min, back to 5 s after a good call.

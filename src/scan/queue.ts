@@ -9,6 +9,7 @@
  * deck is registered. kf.c gets the hash of a code, never the code.
  */
 import { AuthError, HttpError } from "../http.ts";
+import { MvPacer, mvPace } from "../mvpace.ts";
 import { locKey } from "../sites/kfc.ts";
 import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
@@ -24,8 +25,8 @@ import {
   type Taken,
 } from "./layout.ts";
 
-/** The MV pace: one call each 5 s, doubled on a 429 up to 2 min. */
-export const mvPace = { base: 5_000, max: 120_000, tries429: 8 } as const;
+/** The MV pace: one call each 5 s, doubled on a 429 up to 2 min (one pace for the whole extension). */
+export { mvPace };
 
 export type ItemStatus =
   | "queued"
@@ -158,6 +159,8 @@ export interface ScanDeps {
   settings(): Promise<ScanSettings>;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** The MV pace that the sync engine shares; without it the queue has its own. */
+  pacer?: MvPacer;
   /** Called when a call of MV answers 401: the account behind the cookie is not known any more. */
   mvAuthFailed?(): void;
   /** The most time that a sync with kf.c takes, in ms (default 60 000). */
@@ -195,7 +198,7 @@ export const decksWait = { base: 10_000, max: 300_000, tries: 12 } as const;
 
 interface State {
   seq: number;
-  /** The wait before the next MV call. */
+  /** The wait before the next MV call (kept here for a restart; the pacer holds the live value). */
   wait: number;
   lastMv: number;
   lastSlot: string | null;
@@ -285,8 +288,17 @@ export class ScanQueue {
   private paused = false;
   private readonly d: ScanDeps;
 
+  /** The one MV pace: shared with the sync engine when the caller gives it. */
+  private readonly pacer: MvPacer;
+
   constructor(d: ScanDeps) {
     this.d = d;
+    this.pacer =
+      d.pacer ??
+      new MvPacer(
+        () => d.now(),
+        (ms) => d.sleep(ms),
+      );
   }
 
   /**
@@ -318,6 +330,8 @@ export class ScanQueue {
       const c = got[key.copies];
       this.copies = new Map(Array.isArray(c) ? (c as Copy[]).map((x) => [x.copyId, x]) : []);
       this.state = { ...idle(), ...(got[key.state] as Partial<State> | undefined) };
+      this.pacer.wait = Math.max(this.pacer.wait, this.state.wait);
+      this.pacer.lastMv = Math.max(this.pacer.lastMv, this.state.lastMv);
       await this.placeWaiting();
       this.kick();
       // A deck that waited for Decks when the worker stopped goes on waiting.
@@ -383,6 +397,8 @@ export class ScanQueue {
   }
 
   private async save(): Promise<void> {
+    this.state.wait = this.pacer.wait;
+    this.state.lastMv = this.pacer.lastMv;
     await this.d.kv.set({
       [key.queue]: this.entries,
       [key.copies]: [...this.copies.values()],
@@ -407,7 +423,7 @@ export class ScanQueue {
     return {
       left,
       waiting,
-      etaMs: left * this.state.wait,
+      etaMs: left * this.pacer.wait,
       banner: this.state.banner,
       retryable,
       dismissable,
@@ -433,6 +449,8 @@ export class ScanQueue {
     this.takenMust = true;
     this.goodTexts = null;
     this.state = idle();
+    this.pacer.fast();
+    this.pacer.lastMv = 0;
     this.paused = false;
     this.loaded = Promise.resolve();
     await this.d.kv.remove(Object.values(key));
@@ -1486,11 +1504,7 @@ export class ScanQueue {
 
   private mvCall<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.mvLock.then(async () => {
-      const gap = this.state.lastMv + this.state.wait - this.d.now();
-      if (this.state.lastMv > 0 && gap > 0) {
-        await this.d.sleep(gap);
-      }
-      this.state.lastMv = this.d.now();
+      await this.pacer.turn();
       return fn();
     });
     this.mvLock = run.catch(() => undefined);
@@ -1517,10 +1531,10 @@ export class ScanQueue {
 
   // Slow down after a 429: double the wait up to 2 min, and ask again.
   private slow(retryAfterMs: number | null): void {
-    this.state.wait = Math.min(Math.max(this.state.wait * 2, retryAfterMs ?? 0), mvPace.max);
-    this.state.banner = `Master Vault is slow: waiting ${Math.round(this.state.wait / 1000)} s`;
+    this.pacer.slow(retryAfterMs);
+    this.state.banner = `Master Vault is slow: waiting ${Math.round(this.pacer.wait / 1000)} s`;
     // The log line has no code.
-    console.warn("scan: MV answered 429, wait", this.state.wait);
+    console.warn("scan: MV answered 429, wait", this.pacer.wait);
   }
 
   private backoff(e: Entry, retryAfterMs: number | null): void {
@@ -1719,7 +1733,7 @@ export class ScanQueue {
 
   // A step that MV answered well: back to the normal wait.
   private fast(): void {
-    this.state.wait = mvPace.base;
+    this.pacer.fast();
     if (this.state.banner.startsWith("Master Vault is slow")) {
       this.state.banner = "";
     }

@@ -1,5 +1,6 @@
 import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
+import { MvPacer } from "./mvpace.ts";
 import { readMvSyncStatus } from "./record.ts";
 import { desktopEngine } from "./engine/scan.ts";
 import { AuthError, type Fetch, HttpError, sleep } from "./http.ts";
@@ -127,6 +128,9 @@ const engineMvToken = async (): Promise<string | null> => {
   }
 };
 
+// The one MV pace: the sync engine and the scan queue take their turns at it.
+const mvPacer = new MvPacer(Date.now, (ms) => keepAlive(ms));
+
 const engine = new Engine({
   store,
   mv: new Mv(f),
@@ -143,6 +147,7 @@ const engine = new Engine({
     chrome.runtime.sendMessage({ type: "STATUS", status }).catch(() => {});
     spinIcon(status.state === "running");
   },
+  pacer: mvPacer,
 });
 runOf = () => engine.currentRun();
 
@@ -195,6 +200,7 @@ const scanQueue = new ScanQueue({
   mvAuthFailed: () => scanAccount.clear(),
   now: Date.now,
   sleep: keepAlive,
+  pacer: mvPacer,
 });
 const importQueue = new ImportQueue({
   kv: chrome.storage.local as unknown as KV,

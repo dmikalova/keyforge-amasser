@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { MvPacer } from "../src/mvpace.ts";
 import { AuthError, HttpError } from "../src/http.ts";
 import { codeHash } from "../src/scan/code.ts";
 import { parseLayout, type Taken } from "../src/scan/layout.ts";
@@ -107,8 +108,9 @@ const world = (answers: (code: string, call: number) => RegisterResult | Error) 
   };
   const settings: ScanSettings = { layout, fillGaps: false };
   const kv = new MemoryKV();
-  const make = () =>
+  const make = (pacer?: MvPacer) =>
     new ScanQueue({
+      ...(pacer === undefined ? {} : { pacer }),
       kv,
       mv,
       kfc,
@@ -2129,6 +2131,27 @@ describe("a new deck is done when Decks has it (T-294)", () => {
     expect(q.queue()[0]?.message).toBe(
       "Decks has not loaded this deck, or this account cannot claim it. Retry later",
     );
+  });
+
+  it("takes its turns at a pace that the sync engine shares", async () => {
+    const w = world((c) => created(c));
+    const pacer = new MvPacer(w.clock, (ms) => {
+      w.advance(ms);
+      return Promise.resolve();
+    });
+    const q = w.make(pacer);
+    await q.load();
+    // The engine got a 429 on its own MV call: the queue waits the doubled gap too.
+    pacer.lastMv = w.clock();
+    pacer.slow(null);
+    const t0 = w.clock();
+    await q.scan(codeN(1), add);
+    await q.idle();
+    const reg = w.mvCalls.find((c) => c.kind === "register");
+    expect((reg?.at ?? 0) - t0).toBeGreaterThanOrEqual(10_000);
+    // A scan that MV answered well brings the pace back for both.
+    expect(pacer.wait).toBe(5_000);
+    expect(pacer.lastMv).toBeGreaterThan(t0);
   });
 
   it("slows the shared MV pace when the import gets a 429", async () => {

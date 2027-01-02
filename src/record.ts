@@ -67,9 +67,6 @@ export interface ScoreSource {
 }
 
 export interface RecordPace {
-  /** The time between two MV writes (the MV pace), doubled on a 429 up to mvWriteMax. */
-  mvWrite: number;
-  mvWriteMax: number;
   /** The most MV writes of one run. */
   pushes: number;
 }
@@ -81,7 +78,12 @@ export interface RecordEnv {
   kfcToken: string;
   pace: RecordPace;
   now(): number;
-  sleep(ms: number): Promise<void>;
+  /** Turn waits for the turn at the one MV pace that the scan queue shares, then takes it. */
+  turn(): Promise<void>;
+  /** Slow doubles the MV wait after a 429 (the queue slows down too). */
+  slow(retryAfterMs: number | null): void;
+  /** Fast goes back to the normal MV wait after a call that MV answered well. */
+  fast(): void;
   say(text: string, level?: "info" | "warn"): void;
   /** Called when MV answers 401 or 403 on a write: the account signs in again. */
   mvAuthFailed(account: { id: string; token: string }): Promise<void>;
@@ -103,7 +105,6 @@ const pacedWrites = async (
   jobs: Job[],
 ): Promise<{ pushed: number; deferred: number; error: string }> => {
   const out = { pushed: 0, deferred: 0, error: "" };
-  let wait = env.pace.mvWrite;
   let writes = 0;
   // MV busy ends all the writes of the run; a refused sign-in ends only that account's writes.
   let stopped = false;
@@ -114,10 +115,11 @@ const pacedWrites = async (
       continue;
     }
     for (let tries = 0; ; tries++) {
-      await env.sleep(wait);
+      await env.turn();
       writes++;
       try {
         await job.run();
+        env.fast();
         out.pushed++;
         break;
       } catch (e) {
@@ -129,7 +131,7 @@ const pacedWrites = async (
           break;
         }
         if (e instanceof HttpError && e.status === 429) {
-          wait = Math.min(Math.max(wait * 2, e.retryAfterMs ?? 0), env.pace.mvWriteMax);
+          env.slow(e.retryAfterMs);
           if (tries + 1 >= writeTries) {
             out.error = "Master Vault is busy: the rest waits for the next run";
             out.deferred++;
@@ -332,7 +334,6 @@ export const sendNotes = async (
   }
   const have = new Map<string, { src: NoteDeck; id: string | null; text: string }>();
   let taken = 0;
-  let wait = env.pace.mvWrite;
   let stopped = false;
   let busy = false;
   for (const d of decks) {
@@ -340,9 +341,10 @@ export const sendNotes = async (
       break;
     }
     for (let tries = 0; ; tries++) {
-      await env.sleep(wait);
+      await env.turn();
       try {
         const n = await env.mv.deckNote(d.account.token, d.deckId);
+        env.fast();
         have.set(d.deckId, {
           src: d,
           id: n === null ? null : n.id,
@@ -358,7 +360,7 @@ export const sendNotes = async (
           break;
         }
         if (e instanceof HttpError && e.status === 429) {
-          wait = Math.min(Math.max(wait * 2, e.retryAfterMs ?? 0), env.pace.mvWriteMax);
+          env.slow(e.retryAfterMs);
           if (tries + 1 >= writeTries) {
             st.error = "Master Vault is busy: the rest waits for the next run";
             stopped = true;

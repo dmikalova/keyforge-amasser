@@ -1,3 +1,4 @@
+import { MvPacer } from "../src/mvpace.ts";
 import type { LogFields } from "../src/log.ts";
 import type { Fetch } from "../src/http.ts";
 import { Dok } from "../src/sites/dok.ts";
@@ -127,11 +128,11 @@ export const fastPace: Pace = {
   stale: 1,
   library: 1_000_000,
   notes: 1_000_000,
-  mvWrite: 0,
-  mvWriteMax: 0,
   recordPushes: 50,
   recordPages: 8,
   noteReads: 30,
+  record: 1_000_000,
+  mvNotes: 1_000_000,
 };
 
 export interface Rig {
@@ -144,9 +145,11 @@ export interface Rig {
   mvToken: { value: string | null };
   /** The sites that the person did not grant access to. */
   noAccess: Set<string>;
+  /** The one MV pace of the engine (and, in the extension, of the scan queue). */
+  pacer: MvPacer;
 }
 
-export const rig = (): Rig => {
+export const rig = (limits: { base: number; max: number } = { base: 0, max: 0 }): Rig => {
   const kv = new MemoryKV();
   const store = new Store(kv);
   const net = new FakeFetch();
@@ -155,6 +158,14 @@ export const rig = (): Rig => {
   const mvToken = { value: null as string | null };
   let clock = 1_000;
   const noAccess = new Set<string>();
+  const pacer = new MvPacer(
+    () => clock,
+    (ms) => {
+      clock += ms;
+      return Promise.resolve();
+    },
+    limits,
+  );
   const engine = new Engine(
     {
       store,
@@ -172,10 +183,11 @@ export const rig = (): Rig => {
         return Promise.resolve();
       },
       notify: (s) => statuses.push(s),
+      pacer,
     },
     fastPace,
   );
-  return { kv, store, net, engine, statuses, reports, mvToken, noAccess };
+  return { kv, store, net, engine, statuses, reports, mvToken, noAccess, pacer };
 };
 
 /** MvDecks answers the Master Vault deck pages from a newest-first list of deck IDs. */
