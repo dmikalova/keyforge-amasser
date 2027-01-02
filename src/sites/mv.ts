@@ -163,6 +163,57 @@ export class Mv {
   }
 
   /**
+   * DeckNote reads the note of a deck with the single-deck call (the list has no notes). MV has
+   * one note a deck; if it has more, this is the newest. No note gives null. A 401 or 403 throws
+   * AuthError; a 429 throws HttpError with retryAfterMs. The text is never logged.
+   */
+  async deckNote(
+    token: string,
+    deckId: string,
+    signal?: AbortSignal,
+  ): Promise<{ id: string; text: string } | null> {
+    const url = `${mvBase}/api/decks/v2/${encodeURIComponent(deckId)}/?links=cards,notes,accolades`;
+    const r = obj(await call(this.f, url, this.init(token, signal)));
+    let best: { id: string; text: string; at: number } | null = null;
+    for (const n of arr(obj(r["_linked"])["notes"])) {
+      const o = obj(n);
+      const id = str(o["id"]);
+      const at = Date.parse(str(o["created_timestamp"]));
+      const when = Number.isFinite(at) ? at : 0;
+      if (id !== "" && typeof o["text"] === "string" && (best === null || when >= best.at)) {
+        best = { id, text: o["text"], at: when };
+      }
+    }
+    return best === null ? null : { id: best.id, text: best.text };
+  }
+
+  /**
+   * SetNote writes the note of a deck: a new one (POST) or the text of the note it has (PUT).
+   * It never deletes a note. A 401 or 403 throws AuthError; a 429 throws HttpError.
+   */
+  async setNote(
+    token: string,
+    deckId: string,
+    text: string,
+    noteId: string | null,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const base = `${mvBase}/api/decks/v2/${encodeURIComponent(deckId)}/notes/`;
+    await call(this.f, noteId === null ? base : `${base}${encodeURIComponent(noteId)}/`, {
+      method: noteId === null ? "POST" : "PUT",
+      credentials: "include",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: `Token ${token}`,
+        "x-authorization": `Token ${token}`,
+      },
+      body: JSON.stringify({ text }),
+      signal: signal ?? null,
+    });
+  }
+
+  /**
    * SetCasualScores writes the casual record of a deck (absolute numbers, so it can be
    * repeated). A 401 or 403 throws AuthError; a 429 throws HttpError with retryAfterMs.
    */

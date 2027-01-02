@@ -26,6 +26,8 @@ export interface RecordStatus {
   invalid: number;
   /** Pushes that wait for the next run (the cap of a run, a 429, a lost sign-in). */
   deferred: number;
+  /** The person turned the note sync on (on keyforge.cards). */
+  syncNotes: boolean;
   /** The list of MV had no casual field on the pages of the run: nothing was sent. */
   unavailable: boolean;
   /** keyforge.cards has no such route (an old server). */
@@ -45,6 +47,7 @@ export const emptyRecord = (): RecordStatus => ({
   unknown: 0,
   invalid: 0,
   deferred: 0,
+  syncNotes: false,
   unavailable: false,
   unsupported: false,
   error: "",
@@ -78,6 +81,65 @@ export interface RecordEnv {
   mvAuthFailed(account: { id: string; token: string }): Promise<void>;
 }
 
+/** A write to MV that a run does. */
+interface Job {
+  account: { id: string; token: string };
+  run(): Promise<void>;
+}
+
+/**
+ * PacedWrites does MV writes one call each pace (doubled on a 429, three tries for a write, then
+ * the rest waits for the next run), at most `pushes` writes. It returns counts, never a text
+ * of a deck.
+ */
+const pacedWrites = async (
+  env: RecordEnv,
+  jobs: Job[],
+): Promise<{ pushed: number; deferred: number; error: string }> => {
+  const out = { pushed: 0, deferred: 0, error: "" };
+  let wait = env.pace.mvWrite;
+  let writes = 0;
+  let stopped = false;
+  for (const job of jobs) {
+    if (stopped || writes >= env.pace.pushes) {
+      out.deferred++;
+      continue;
+    }
+    for (let tries = 0; ; tries++) {
+      await env.sleep(wait);
+      writes++;
+      try {
+        await job.run();
+        out.pushed++;
+        break;
+      } catch (e) {
+        if (e instanceof AuthError) {
+          await env.mvAuthFailed(job.account);
+          out.error = "Sign in to Master Vault again";
+          out.deferred++;
+          stopped = true;
+          break;
+        }
+        if (e instanceof HttpError && e.status === 429) {
+          wait = Math.min(Math.max(wait * 2, e.retryAfterMs ?? 0), env.pace.mvWriteMax);
+          if (tries + 1 >= writeTries) {
+            out.error = "Master Vault is busy: the rest waits for the next run";
+            out.deferred++;
+            stopped = true;
+            break;
+          }
+          continue;
+        }
+        // Another failure of this write: the next run asks again.
+        out.error = "Master Vault did not take a write";
+        out.deferred++;
+        break;
+      }
+    }
+  }
+  return out;
+};
+
 const batch = 200;
 /** The tries of one MV write that gets a 429. */
 const writeTries = 3;
@@ -94,11 +156,7 @@ export const sendScores = async (
   const st = emptyRecord();
   st.at = env.now();
   st.decks = sources.length;
-  if (unavailable) {
-    st.unavailable = true;
-    env.say("Record sync: the list of Master Vault has no casual record, nothing sent");
-    return st;
-  }
+  // The settings are read at the start of each record sync, even when there is nothing to send.
   const settings = await env.kfc.syncSettings(env.kfcToken);
   if (settings === null) {
     st.unsupported = true;
@@ -106,6 +164,12 @@ export const sendScores = async (
     return st;
   }
   st.mode = settings.conflictMode;
+  st.syncNotes = settings.syncNotes;
+  if (unavailable) {
+    st.unavailable = true;
+    env.say("Record sync: the list of Master Vault has no casual record, nothing sent");
+    return st;
+  }
   const byDeck = new Map(sources.map((s) => [s.deckId, s]));
   const push: { src: ScoreSource; wins: number; losses: number }[] = [];
   const unknown: ScoreSource[] = [];
@@ -162,49 +226,19 @@ export const sendScores = async (
     await send(unknown, true);
   }
 
-  // The writes to MV: one call each pace, at most `pushes` a run, each one absolute.
-  let wait = env.pace.mvWrite;
-  let writes = 0;
-  let stopped = false;
-  for (const p of push) {
-    if (stopped || writes >= env.pace.pushes) {
-      st.deferred++;
-      continue;
-    }
-    for (let tries = 0; ; tries++) {
-      await env.sleep(wait);
-      writes++;
-      try {
-        await env.mv.setCasualScores(p.src.account.token, p.src.account.id, p.src.deckId, {
-          wins: p.wins,
-          losses: p.losses,
-        });
-        st.pushed++;
-        break;
-      } catch (e) {
-        if (e instanceof AuthError) {
-          await env.mvAuthFailed(p.src.account);
-          st.error = "Sign in to Master Vault again";
-          st.deferred++;
-          stopped = true;
-          break;
-        }
-        if (e instanceof HttpError && e.status === 429) {
-          wait = Math.min(Math.max(wait * 2, e.retryAfterMs ?? 0), env.pace.mvWriteMax);
-          if (tries + 1 >= writeTries) {
-            st.error = "Master Vault is busy: the rest waits for the next run";
-            st.deferred++;
-            stopped = true;
-            break;
-          }
-          continue;
-        }
-        // Another failure of this write: the next run asks again.
-        st.error = "Master Vault did not take a record";
-        st.deferred++;
-        break;
-      }
-    }
+  const jobs: Job[] = push.map((p) => ({
+    account: p.src.account,
+    run: () =>
+      env.mv.setCasualScores(p.src.account.token, p.src.account.id, p.src.deckId, {
+        wins: p.wins,
+        losses: p.losses,
+      }),
+  }));
+  const done = await pacedWrites(env, jobs);
+  st.pushed = done.pushed;
+  st.deferred += done.deferred;
+  if (done.error !== "") {
+    st.error = done.error;
   }
   env.say(
     `Record sync (${st.mode}): ${st.decks} decks, ${st.ok} new on keyforge.cards, ${st.same} same, ` +
@@ -214,3 +248,216 @@ export const sendScores = async (
   );
   return st;
 };
+
+/** The most characters of a note on kf.c; a longer note is never sent. */
+export const maxNote = 5000;
+
+/** The result of the last MV note sync: counts and fixed texts only. */
+export interface NotesStatus {
+  at: number;
+  mode: ConflictMode | "";
+  /** The decks whose note the run read from MV. */
+  read: number;
+  ok: number;
+  same: number;
+  pushed: number;
+  kept: number;
+  unknown: number;
+  invalid: number;
+  deferred: number;
+  /** The person did not turn the note sync on (on keyforge.cards): nothing was read. */
+  off: boolean;
+  unsupported: boolean;
+  error: string;
+}
+
+export const emptyNotes = (): NotesStatus => ({
+  at: 0,
+  mode: "",
+  read: 0,
+  ok: 0,
+  same: 0,
+  pushed: 0,
+  kept: 0,
+  unknown: 0,
+  invalid: 0,
+  deferred: 0,
+  off: false,
+  unsupported: false,
+  error: "",
+});
+
+export interface NoteDeck {
+  deckId: string;
+  account: { id: string; token: string };
+}
+
+/**
+ * SendNotes reads the note of each given deck from MV (one call each pace, doubled on a 429),
+ * sends them to kf.c and writes to MV what the answers say. It returns the status and how many
+ * of the given decks it took (the cursor moves by that). It makes no MV call unless kf.c says
+ * the note sync is on, read again just now. The note text lives in this function only.
+ */
+export const sendNotes = async (
+  env: RecordEnv,
+  decks: NoteDeck[],
+): Promise<{ status: NotesStatus; taken: number }> => {
+  const st = emptyNotes();
+  st.at = env.now();
+  const settings = await env.kfc.syncSettings(env.kfcToken);
+  if (settings === null) {
+    st.unsupported = true;
+    return { status: st, taken: 0 };
+  }
+  st.mode = settings.conflictMode;
+  if (!settings.syncNotes) {
+    st.off = true;
+    return { status: st, taken: 0 };
+  }
+  const have = new Map<string, { src: NoteDeck; id: string | null; text: string }>();
+  let taken = 0;
+  let wait = env.pace.mvWrite;
+  let stopped = false;
+  for (const d of decks) {
+    if (stopped) {
+      break;
+    }
+    for (let tries = 0; ; tries++) {
+      await env.sleep(wait);
+      try {
+        const n = await env.mv.deckNote(d.account.token, d.deckId);
+        have.set(d.deckId, {
+          src: d,
+          id: n === null ? null : n.id,
+          text: n === null ? "" : n.text.trim(),
+        });
+        taken++;
+        break;
+      } catch (e) {
+        if (e instanceof AuthError) {
+          await env.mvAuthFailed(d.account);
+          st.error = "Sign in to Master Vault again";
+          stopped = true;
+          break;
+        }
+        if (e instanceof HttpError && e.status === 429) {
+          wait = Math.min(Math.max(wait * 2, e.retryAfterMs ?? 0), env.pace.mvWriteMax);
+          if (tries + 1 >= writeTries) {
+            st.error = "Master Vault is busy: the rest waits for the next run";
+            stopped = true;
+            break;
+          }
+          continue;
+        }
+        // This deck could not be read: the next round asks again.
+        taken++;
+        break;
+      }
+    }
+  }
+  st.read = have.size;
+  const items: { deckId: string; note: string }[] = [];
+  for (const [deckId, h] of have) {
+    if (h.text.length > maxNote) {
+      st.invalid++;
+    } else {
+      items.push({ deckId, note: h.text });
+    }
+  }
+  const push: { deckId: string; text: string }[] = [];
+  const unknown: string[] = [];
+  const send = async (
+    list: { deckId: string; note: string }[],
+    again: boolean,
+  ): Promise<boolean> => {
+    for (let i = 0; i < list.length; i += batch) {
+      const answer = await env.kfc.putMvNotes(env.kfcToken, list.slice(i, i + batch));
+      if (answer === null) {
+        st.unsupported = true;
+        return false;
+      }
+      if (answer === "off") {
+        st.off = true;
+        return false;
+      }
+      st.mode = answer.mode;
+      for (const r of answer.results) {
+        if (!have.has(r.deckId)) {
+          continue;
+        }
+        if (r.result === "ok") {
+          st.ok++;
+        } else if (r.result === "same") {
+          st.same++;
+        } else if (r.result === "kept") {
+          st.kept++;
+        } else if (r.result === "push") {
+          if (r.note !== undefined && r.note.trim() !== "" && r.note.length <= maxNote) {
+            push.push({ deckId: r.deckId, text: r.note });
+          } else {
+            st.invalid++;
+          }
+        } else if (r.result === "unknown" && !again) {
+          unknown.push(r.deckId);
+        } else if (r.result === "unknown") {
+          st.unknown++;
+        } else {
+          st.invalid++;
+        }
+      }
+    }
+    return true;
+  };
+  if ((await send(items, false)) && unknown.length > 0) {
+    for (let i = 0; i < unknown.length; i += 500) {
+      await env.kfc.mine(env.kfcToken, unknown.slice(i, i + 500));
+    }
+    const again = new Set(unknown);
+    await send(
+      items.filter((x) => again.has(x.deckId)),
+      true,
+    );
+  }
+  const jobs: Job[] = [];
+  for (const p of push) {
+    const h = have.get(p.deckId);
+    if (h !== undefined) {
+      jobs.push({
+        account: h.src.account,
+        run: () => env.mv.setNote(h.src.account.token, p.deckId, p.text, h.id),
+      });
+    }
+  }
+  const done = await pacedWrites(env, jobs);
+  st.pushed = done.pushed;
+  st.deferred = done.deferred;
+  if (done.error !== "") {
+    st.error = done.error;
+  }
+  if (!st.off && !st.unsupported) {
+    env.say(
+      `MV note sync (${st.mode}): ${st.read} decks read, ${st.ok} new on keyforge.cards, ${st.same} same, ` +
+        `${st.pushed} written to Master Vault, ${st.kept} conflicts, ${st.unknown} unknown, ` +
+        `${st.invalid} invalid, ${st.deferred} later`,
+      st.error === "" ? "info" : "warn",
+    );
+  }
+  return { status: st, taken };
+};
+
+/** AddNotes adds the counts of two MV note runs (two accounts of one sync). */
+export const addNotes = (a: NotesStatus, b: NotesStatus): NotesStatus => ({
+  at: b.at,
+  mode: b.mode,
+  read: a.read + b.read,
+  ok: a.ok + b.ok,
+  same: a.same + b.same,
+  pushed: a.pushed + b.pushed,
+  kept: a.kept + b.kept,
+  unknown: a.unknown + b.unknown,
+  invalid: a.invalid + b.invalid,
+  deferred: a.deferred + b.deferred,
+  off: a.off || b.off,
+  unsupported: a.unsupported || b.unsupported,
+  error: a.error === "" ? b.error : a.error,
+});

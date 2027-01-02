@@ -260,6 +260,8 @@ describe("first sync to keyforge.cards", () => {
     r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
     // keyforge.cards already has every deck: it answers 204 and changes nothing.
     r.net.on("POST", "https://decks.keyforge.cards/api/amasser/mine", () => ({ status: 204 }));
+    // An old server without the record routes.
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/sync", () => ({ status: 404 }));
     return r;
   };
 
@@ -690,6 +692,8 @@ describe("the end of a sync", () => {
     r.net.on("PUT", "https://decks.keyforge.cards/api/amasser/settings", () => ({ json: {} }));
     r.net.on("POST", mine, () => ({ status: 204 }));
     r.net.on("POST", "https://decks.keyforge.cards/api/amasser/unmine", () => ({ status: 204 }));
+    // An old server without the record routes.
+    r.net.on("GET", "https://decks.keyforge.cards/api/amasser/sync", () => ({ status: 404 }));
     return r;
   };
   const end = async (r: ReturnType<typeof rig>) =>

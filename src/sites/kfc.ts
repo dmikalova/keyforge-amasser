@@ -1,4 +1,4 @@
-import { arr, call, type Fetch, HttpError, obj, sleep, str } from "../http.ts";
+import { AuthError, arr, call, type Fetch, HttpError, obj, sleep, str } from "../http.ts";
 import { normalize } from "../settings.ts";
 import type { Taken } from "../scan/layout.ts";
 import type { Copy } from "../scan/queue.ts";
@@ -42,6 +42,8 @@ export interface ScoreAnswer {
   /** The numbers of kf.c, for push and kept. */
   wins?: number;
   losses?: number;
+  /** The note of kf.c, for push and kept of a note. */
+  note?: string;
 }
 
 const results: readonly string[] = ["ok", "same", "push", "kept", "unknown", "invalid"];
@@ -335,6 +337,46 @@ export class Kfc {
       if (typeof x["wins"] === "number" && typeof x["losses"] === "number") {
         a.wins = x["wins"];
         a.losses = x["losses"];
+      }
+      return a;
+    });
+    return { mode: m === "mv" || m === "kfc" ? m : "keep", results: out };
+  }
+
+  /**
+   * PutMvNotes sends the note that MV has for each deck it read (at most 200; an empty text is a
+   * deck without a note). "off" is a 403 notes_off (the person did not turn the note sync on);
+   * a server without the route gives null. The answer is in the order of the request.
+   */
+  async putMvNotes(
+    refresh: string,
+    items: { deckId: string; note: string }[],
+    signal?: AbortSignal,
+  ): Promise<{ mode: ConflictMode; results: ScoreAnswer[] } | "off" | null> {
+    let r: unknown;
+    try {
+      r = await this.api(refresh, "PUT", "/api/amasser/notes/mv", signal, { items });
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
+        return null;
+      }
+      if (e instanceof AuthError && e.status === 403 && str(obj(e.body)["error"]) === "notes_off") {
+        return "off";
+      }
+      throw e;
+    }
+    const o = obj(r);
+    const m = o["mode"];
+    const list = arr(o["results"]);
+    const out: ScoreAnswer[] = items.map((item, i) => {
+      const x = obj(list[i]);
+      const res = str(x["result"]);
+      const a: ScoreAnswer = {
+        deckId: item.deckId,
+        result: results.includes(res) ? (res as SyncResult) : "invalid",
+      };
+      if (typeof x["note"] === "string") {
+        a.note = x["note"];
       }
       return a;
     });

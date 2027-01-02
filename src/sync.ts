@@ -1,7 +1,14 @@
 import { AuthError, HttpError } from "./http.ts";
 import { redact } from "./redact.ts";
 import { mergeNote, mergeTags } from "./merge.ts";
-import { sendScores, type ScoreSource } from "./record.ts";
+import {
+  addNotes,
+  type NotesStatus,
+  sendNotes,
+  sendScores,
+  type RecordEnv,
+  type ScoreSource,
+} from "./record.ts";
 import { sources } from "./settings.ts";
 import { type Dok } from "./sites/dok.ts";
 import { type Kfc } from "./sites/kfc.ts";
@@ -54,6 +61,7 @@ const connectKey = "connect.pending";
 /** NotesKey names the time of the last notes sync. */
 const notesKey = "notes.last";
 const recordKey = "record.status";
+const mvNotesKey = "record.notes";
 
 /**
  * DokFeaturesKey names what DoK last let the account do. DoK keeps notes and
@@ -86,6 +94,8 @@ export interface Pace {
   recordPushes: number;
   /** The most list pages that one run reads beyond the new decks, for the record. */
   recordPages: number;
+  /** The most MV notes that one run reads (one call each, at the MV pace). */
+  noteReads: number;
 }
 
 export const pace: Pace = {
@@ -102,6 +112,7 @@ export const pace: Pace = {
   mvWriteMax: 120_000,
   recordPushes: 50,
   recordPages: 8,
+  noteReads: 30,
 };
 
 export interface Deps {
@@ -195,6 +206,8 @@ export class Engine {
   private casual = new Map<string, ScoreSource>();
   /** Whether a list page of the running sync had a casual field. */
   private casualSeen = false;
+  /** What the record step read of the note switch in this run (read again before any note call). */
+  private notesOn = false;
   /** The list pages that the running sync read, by account ("id:page"), and each list's last page. */
   private readPages = new Set<string>();
   private lastPage = new Map<string, number>();
@@ -356,6 +369,7 @@ export class Engine {
     this.accolades = new Map();
     this.casual = new Map();
     this.casualSeen = false;
+    this.notesOn = false;
     this.readPages = new Set();
     this.lastPage = new Map();
     this.noAccess = new Set();
@@ -443,6 +457,7 @@ export class Engine {
       }
       if (only === "") {
         await this.recordSync(settings, signal);
+        await this.mvNotesSync(settings, signal);
       }
       if (
         (settings.notes.sync || settings.notes.tags) &&
@@ -1192,32 +1207,83 @@ export class Engine {
     const sources = [...this.casual.values()].filter((x) => ok.has(x.account.id));
     await this.each(ka, signal, async () => {
       const st = await sendScores(
-        {
-          kfc: this.d.kfc,
-          mv: this.d.mv,
-          kfcToken: ka.token,
-          pace: {
-            mvWrite: this.p.mvWrite,
-            mvWriteMax: this.p.mvWriteMax,
-            pushes: this.p.recordPushes,
-          },
-          now: this.d.now,
-          sleep: (ms) => this.d.sleep(ms, signal),
-          say: (text, level) =>
-            this.say(text, {
-              site: "mv",
-              step: "record",
-              ...(level === undefined ? {} : { level }),
-            }),
-          mvAuthFailed: async (acc) => {
-            await store.signOut("mv", acc.id, acc.token);
-            this.problems = true;
-          },
-        },
+        this.recordEnv(ka.token, "record", signal),
         sources,
         !this.casualSeen && this.readPages.size > 0,
       );
+      this.notesOn = st.syncNotes;
       await store.setMeta(recordKey, st);
+    });
+  }
+
+  private recordEnv(kfcToken: string, step: string, signal: AbortSignal): RecordEnv {
+    return {
+      kfc: this.d.kfc,
+      mv: this.d.mv,
+      kfcToken,
+      pace: {
+        mvWrite: this.p.mvWrite,
+        mvWriteMax: this.p.mvWriteMax,
+        pushes: this.p.recordPushes,
+      },
+      now: this.d.now,
+      sleep: (ms) => this.d.sleep(ms, signal),
+      say: (text, level) =>
+        this.say(text, { site: "mv", step, ...(level === undefined ? {} : { level }) }),
+      mvAuthFailed: async (acc) => {
+        await this.d.store.signOut("mv", acc.id, acc.token);
+        this.problems = true;
+      },
+    };
+  }
+
+  /**
+   * MvNotesSync is the opt-in note sync of MV (the person turned it on at keyforge.cards). It
+   * reads a bounded number of decks a run from a cursor, one MV call each at the MV pace. It
+   * keeps no note text and no hash: the text lives in the call only. It runs before the DoK
+   * notes step, so a note of MV reaches DoK in the same run.
+   */
+  private async mvNotesSync(settings: Settings, signal: AbortSignal): Promise<void> {
+    const { store } = this.d;
+    const ka = (await store.accounts("kfc")).find((x) => !x.signedOut);
+    // The record step read the switch at the start of the run; sendNotes reads it again before
+    // the first note call, so a switch that was turned off meanwhile is honoured.
+    if (ka === undefined || !this.notesOn || !settings.targets.kfc || !(await this.reach("mv"))) {
+      return;
+    }
+    const mvs = (await store.accounts("mv")).filter(
+      (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
+    );
+    await this.each(ka, signal, async () => {
+      const env = this.recordEnv(ka.token, "notes", signal);
+      let total: NotesStatus | null = null;
+      let left = this.p.noteReads;
+      for (const a of mvs) {
+        if (left <= 0) {
+          break;
+        }
+        const key = `notes.cursor.${a.id}`;
+        const ids = await store.mvDecks(a.id);
+        if (ids.length === 0) {
+          continue;
+        }
+        const from = Math.max(0, (await store.meta<number>(key)) ?? 0) % ids.length;
+        const n = Math.min(left, ids.length);
+        const batch = Array.from({ length: n }, (_, i) => ({
+          deckId: ids[(from + i) % ids.length]!,
+          account: { id: a.id, token: a.token },
+        }));
+        const r = await sendNotes(env, batch);
+        left -= Math.max(r.taken, 1);
+        await store.setMeta(key, (from + r.taken) % ids.length);
+        total = total === null ? r.status : addNotes(total, r.status);
+        if (r.status.off || r.status.unsupported || r.status.error !== "") {
+          break;
+        }
+      }
+      if (total !== null) {
+        await store.setMeta(mvNotesKey, total);
+      }
     });
   }
 

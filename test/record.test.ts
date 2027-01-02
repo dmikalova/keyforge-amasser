@@ -117,7 +117,7 @@ describe("the casual record", () => {
     const { r } = await setup({ casual: {} });
     await run(r);
     expect(puts(r)).toHaveLength(0);
-    expect(r.net.count("GET", `${kf}/sync`)).toBe(0);
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(1);
     expect(r.net.calls.filter((c) => /\/api\/decks\/v2\//.test(c.url))).toHaveLength(0);
     expect(await status(r)).toMatchObject({ unavailable: true, pushed: 0 });
     expect((await r.store.status()).error).toBe("");

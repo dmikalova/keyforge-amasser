@@ -53,3 +53,25 @@ Slice 3 exposes it (`MV_SYNC_STATUS`, capability `mv-record-sync`).
 2. Notes, opt in (`syncNotes`): one MV call for each deck at the MV pace with a cursor,
    `PUT /api/amasser/notes/mv`, write back, before the DoK notes sync.
 3. Status message, capability, release notes line.
+
+## Notes (slice 2)
+
+Opt in on keyforge.cards (`syncNotes`, off by default). The record step reads the switch at the
+start of the run; the note step reads it again before its first note call, and a switch that is
+off (or a `403 notes_off`, which is not a sign-out of kf.c) ends the step with no MV note call.
+
+- **Which decks:** the decks the extension knows for each MV account, from a cursor
+  (`notes.cursor.<mv id>`, an index that wraps), at most 30 a run (`noteReads`). One MV call each
+  (`GET /api/decks/v2/<uuid>/?links=cards,notes,accolades`, notes at `_linked.notes`), one call
+  each 5 s, the wait doubled on a 429 (three tries, then the rest waits for the next run and the
+  cursor stays at the deck that was not read).
+- **Send:** `PUT /api/amasser/notes/mv`, `{deckId, note}` for each deck read, an empty text for a
+  deck without a note, the newest note if MV has several. A note over 5000 characters is never
+  sent (`invalid`). Batches of 200. `unknown` is marked mine and asked once more.
+- **Write back:** `push` writes the text of kf.c: `POST /api/decks/v2/<uuid>/notes/` `{text}` if
+  MV has no note, `PUT .../notes/<id>/` if it has one. Never a DELETE. The same pace, 429 rule
+  and cap (50 writes) as the scores. (The exact note URL of MV is not confirmed by a capture.)
+- **Privacy:** the note text lives in the call only. No hash, no text in the log or the status;
+  counts only (`record.notes`).
+- **Order:** the record step, then this step, then the DoK notes step, so an MV note reaches DoK
+  in the same run through the note of kf.c.

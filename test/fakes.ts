@@ -131,6 +131,7 @@ export const fastPace: Pace = {
   mvWriteMax: 0,
   recordPushes: 50,
   recordPages: 8,
+  noteReads: 30,
 };
 
 export interface Rig {
