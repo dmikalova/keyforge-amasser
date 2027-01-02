@@ -1,6 +1,7 @@
 import { AuthError, HttpError } from "./http.ts";
 import { redact } from "./redact.ts";
 import { mergeNote, mergeTags } from "./merge.ts";
+import { sendScores, type ScoreSource } from "./record.ts";
 import { sources } from "./settings.ts";
 import { type Dok } from "./sites/dok.ts";
 import { type Kfc } from "./sites/kfc.ts";
@@ -52,6 +53,7 @@ const connectKey = "connect.pending";
 
 /** NotesKey names the time of the last notes sync. */
 const notesKey = "notes.last";
+const recordKey = "record.status";
 
 /**
  * DokFeaturesKey names what DoK last let the account do. DoK keeps notes and
@@ -77,6 +79,13 @@ export interface Pace {
    * starts. DoK has no edit time, so each notes sync reads all the notes.
    */
   notes: number;
+  /** The time between two MV writes of the record (doubled on a 429 up to mvWriteMax). */
+  mvWrite: number;
+  mvWriteMax: number;
+  /** The most MV writes of the record in one run. */
+  recordPushes: number;
+  /** The most list pages that one run reads beyond the new decks, for the record. */
+  recordPages: number;
 }
 
 export const pace: Pace = {
@@ -89,6 +98,10 @@ export const pace: Pace = {
   stale: 120_000,
   library: 7 * 24 * 3_600_000,
   notes: 3_600_000,
+  mvWrite: 5_000,
+  mvWriteMax: 120_000,
+  recordPushes: 50,
+  recordPages: 8,
 };
 
 export interface Deps {
@@ -178,6 +191,13 @@ export class Engine {
   private run = 0;
   /** The accolade counts of the Master Vault pages that the running sync read. */
   private accolades = new Map<string, number>();
+  /** The casual record of the decks that the running sync read, and the account that listed them. */
+  private casual = new Map<string, ScoreSource>();
+  /** Whether a list page of the running sync had a casual field. */
+  private casualSeen = false;
+  /** The list pages that the running sync read, by account ("id:page"), and each list's last page. */
+  private readPages = new Set<string>();
+  private lastPage = new Map<string, number>();
   /** The sites without access that this sync already warned about. */
   private noAccess = new Set<Site>();
   /** The decks that the running sync added, by site. */
@@ -334,6 +354,10 @@ export class Engine {
     this.firstKfc = false;
     this.resyncKfc = false;
     this.accolades = new Map();
+    this.casual = new Map();
+    this.casualSeen = false;
+    this.readPages = new Set();
+    this.lastPage = new Map();
     this.noAccess = new Set();
     this.run = now();
     this.say(`sync start: ${reason}${only === "" ? "" : ` (${only})`}`, { step: "start" });
@@ -416,6 +440,9 @@ export class Engine {
           }
           await this.each(a, signal, () => this.target(t, a, settings, signal));
         }
+      }
+      if (only === "") {
+        await this.recordSync(settings, signal);
       }
       if (
         (settings.notes.sync || settings.notes.tags) &&
@@ -557,7 +584,16 @@ export class Engine {
   private async mvPage(a: Account, page: number, signal: AbortSignal) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.d.mv.decksPage(a.token, a.id, page, signal);
+        const r = await this.d.mv.decksPage(a.token, a.id, page, signal);
+        this.readPages.add(`${a.id}:${page}`);
+        if (r.ids.length < mvPageSize) {
+          this.lastPage.set(a.id, page);
+        }
+        this.casualSeen ||= r.casualSeen;
+        for (const [id, score] of r.casual) {
+          this.casual.set(id, { deckId: id, score, account: { id: a.id, token: a.token } });
+        }
+        return r;
       } catch (e) {
         if (e instanceof HttpError && e.status === 429 && attempt < 3) {
           await this.pause(this.p.mvRetry, signal, "Master Vault: waiting for the rate limit");
@@ -1128,6 +1164,97 @@ export class Engine {
       }
       throw e;
     }
+  }
+
+  /**
+   * RecordSync sends the casual record of the decks that this run read from the MV list to
+   * kf.c, and writes to MV what kf.c says. The list pages the run read give the decks for free;
+   * a cursor reads a few more pages each run, so that a big collection is covered over runs.
+   */
+  private async recordSync(settings: Settings, signal: AbortSignal): Promise<void> {
+    const { store } = this.d;
+    const ka = (await store.accounts("kfc")).find((x) => !x.signedOut);
+    if (ka === undefined || !settings.targets.kfc || !(await this.reach("mv"))) {
+      return;
+    }
+    const mvs = (await store.accounts("mv")).filter(
+      (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
+    );
+    if (mvs.length === 0) {
+      return;
+    }
+    await this.progress("Master Vault record");
+    for (const a of mvs) {
+      await this.each(a, signal, () => this.recordWalk(a, signal));
+    }
+    // Only the decks of accounts that are still in use.
+    const ok = new Set(mvs.filter((x) => !x.signedOut).map((x) => x.id));
+    const sources = [...this.casual.values()].filter((x) => ok.has(x.account.id));
+    await this.each(ka, signal, async () => {
+      const st = await sendScores(
+        {
+          kfc: this.d.kfc,
+          mv: this.d.mv,
+          kfcToken: ka.token,
+          pace: {
+            mvWrite: this.p.mvWrite,
+            mvWriteMax: this.p.mvWriteMax,
+            pushes: this.p.recordPushes,
+          },
+          now: this.d.now,
+          sleep: (ms) => this.d.sleep(ms, signal),
+          say: (text, level) =>
+            this.say(text, {
+              site: "mv",
+              step: "record",
+              ...(level === undefined ? {} : { level }),
+            }),
+          mvAuthFailed: async (acc) => {
+            await store.signOut("mv", acc.id, acc.token);
+            this.problems = true;
+          },
+        },
+        sources,
+        !this.casualSeen && this.readPages.size > 0,
+      );
+      await store.setMeta(recordKey, st);
+    });
+  }
+
+  /** RecordWalk reads the next list pages of an account from the stored cursor. */
+  private async recordWalk(a: Account, signal: AbortSignal): Promise<void> {
+    const { store } = this.d;
+    const key = `record.cursor.${a.id}`;
+    let page = Math.max(1, (await store.meta<number>(key)) ?? 1);
+    let wrapped = false;
+    let reads = 0;
+    while (reads < this.p.recordPages) {
+      const end = this.lastPage.get(a.id);
+      if (end !== undefined && page > end) {
+        if (wrapped) {
+          page = 1;
+          break;
+        }
+        wrapped = true;
+        page = 1;
+        continue;
+      }
+      if (this.readPages.has(`${a.id}:${page}`)) {
+        page++;
+        continue;
+      }
+      if (reads > 0) {
+        await this.d.sleep(this.p.mvPage, signal);
+      }
+      const r = await this.mvPage(a, page, signal);
+      reads++;
+      if (r.ids.length < mvPageSize) {
+        page = 1;
+        break;
+      }
+      page++;
+    }
+    await store.setMeta(key, page);
   }
 
   private async notesSync(settings: Settings, signal: AbortSignal): Promise<void> {

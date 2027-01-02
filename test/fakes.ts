@@ -44,6 +44,7 @@ export interface Call {
   url: string;
   body: unknown;
   auth: string;
+  xauth: string;
   credentials: string;
 }
 
@@ -78,6 +79,7 @@ export class FakeFetch {
       url,
       body: typeof raw === "string" ? (JSON.parse(raw) as unknown) : null,
       auth: headers["authorization"] ?? "",
+      xauth: headers["x-authorization"] ?? "",
       credentials: init?.credentials ?? "",
     };
     this.calls.push(c);
@@ -125,6 +127,10 @@ export const fastPace: Pace = {
   stale: 1,
   library: 1_000_000,
   notes: 1_000_000,
+  mvWrite: 0,
+  mvWriteMax: 0,
+  recordPushes: 50,
+  recordPages: 8,
 };
 
 export interface Rig {
@@ -178,16 +184,19 @@ export const mvDecks = (
   user: string,
   ids: () => string[],
   accolades: () => Record<string, number> = () => ({}),
+  casual: () => Record<string, Record<string, unknown>> = () => ({}),
 ): void => {
   net.on("GET", new RegExp(`/api/users/v2/${user}/decks/`), (c) => {
     const page = Number(new URL(c.url).searchParams.get("page"));
     const all = ids();
     const counts = accolades();
+    const record = casual();
     return {
       json: {
         count: all.length,
         data: all.slice((page - 1) * 25, page * 25).map((id) => ({
           id,
+          ...record[id],
           _links: {
             accolades: Array.from({ length: counts[id] ?? 0 }, (_, i) => `link-${i}`),
           },

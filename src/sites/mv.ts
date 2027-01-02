@@ -75,6 +75,17 @@ const retryAfter = (r: Response): number | null => {
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) : null;
 };
 
+/** The casual record of a deck: whole numbers from 0 to maxRecord. */
+export interface Casual {
+  wins: number;
+  losses: number;
+}
+
+export const maxRecord = 1_000_000;
+
+const count = (v: unknown): number | null =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= maxRecord ? v : null;
+
 /** Mv calls the Master Vault API with the token of an account. */
 export class Mv {
   private readonly f: Fetch;
@@ -104,13 +115,23 @@ export class Mv {
     userId: string,
     page: number,
     signal?: AbortSignal,
-  ): Promise<{ count: number; ids: string[]; accolades: Map<string, number> }> {
+  ): Promise<{
+    count: number;
+    ids: string[];
+    accolades: Map<string, number>;
+    /** The casual record of the decks that have both numbers (never the organized play numbers). */
+    casual: Map<string, Casual>;
+    /** True when at least one deck of the page has a casual_wins or casual_losses field. */
+    casualSeen: boolean;
+  }> {
     const url =
       `${mvBase}/api/users/v2/${encodeURIComponent(userId)}/decks/` +
       `?page=${page}&page_size=${mvPageSize}&search=&ordering=-date`;
     const r = obj(await call(this.f, url, this.init(token, signal)));
     const ids: string[] = [];
     const accolades = new Map<string, number>();
+    const casual = new Map<string, Casual>();
+    let casualSeen = false;
     for (const d of arr(r["data"])) {
       const o = obj(d);
       const id = str(o["id"]);
@@ -118,13 +139,56 @@ export class Mv {
         continue;
       }
       ids.push(id);
+      if (o["casual_wins"] !== undefined || o["casual_losses"] !== undefined) {
+        casualSeen = true;
+      }
+      const w = count(o["casual_wins"]);
+      const l = count(o["casual_losses"]);
+      if (w !== null && l !== null) {
+        casual.set(id, { wins: w, losses: l });
+      }
       // Each deck links its accolades by link IDs, so only the count is sure.
       const n = arr(obj(o["_links"])["accolades"]).length;
       if (n > 0) {
         accolades.set(id, n);
       }
     }
-    return { count: typeof r["count"] === "number" ? r["count"] : 0, ids, accolades };
+    return {
+      count: typeof r["count"] === "number" ? r["count"] : 0,
+      ids,
+      accolades,
+      casual,
+      casualSeen,
+    };
+  }
+
+  /**
+   * SetCasualScores writes the casual record of a deck (absolute numbers, so it can be
+   * repeated). A 401 or 403 throws AuthError; a 429 throws HttpError with retryAfterMs.
+   */
+  async setCasualScores(
+    token: string,
+    userId: string,
+    deckId: string,
+    score: Casual,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await call(
+      this.f,
+      `${mvBase}/api/users/v2/${encodeURIComponent(userId)}/decks/${encodeURIComponent(deckId)}/casual_scores/`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          authorization: `Token ${token}`,
+          "x-authorization": `Token ${token}`,
+        },
+        body: JSON.stringify({ wins: score.wins, losses: score.losses }),
+        signal: signal ?? null,
+      },
+    );
   }
 
   /**

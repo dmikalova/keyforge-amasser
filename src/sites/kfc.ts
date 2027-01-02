@@ -25,6 +25,27 @@ const retryableServer = (method: string, status: number): boolean =>
   (method === "GET" && (status === 502 || status === 503 || status === 504)) ||
   (method === "PUT" && (status === 502 || status === 503));
 
+/** The conflict rule of the record and note sync; the person sets it on decks.keyforge.cards. */
+export type ConflictMode = "mv" | "kfc" | "keep";
+
+export interface SyncSettings {
+  conflictMode: ConflictMode;
+  syncNotes: boolean;
+}
+
+/** What the server decided for one deck of a sync request. */
+export type SyncResult = "ok" | "same" | "push" | "kept" | "unknown" | "invalid";
+
+export interface ScoreAnswer {
+  deckId: string;
+  result: SyncResult;
+  /** The numbers of kf.c, for push and kept. */
+  wins?: number;
+  losses?: number;
+}
+
+const results: readonly string[] = ["ok", "same", "push", "kept", "unknown", "invalid"];
+
 export interface KfcUser {
   id: string;
   name: string;
@@ -257,6 +278,67 @@ export class Kfc {
 
   async setSettings(refresh: string, s: Settings, signal?: AbortSignal): Promise<void> {
     await this.api(refresh, "PUT", "/api/amasser/settings", signal, { settings: s });
+  }
+
+  /**
+   * SyncSettings reads the conflict mode and the note switch of the account. An old server
+   * without the route gives null; a missing or wrong value is the safe default (keep, off).
+   */
+  async syncSettings(refresh: string, signal?: AbortSignal): Promise<SyncSettings | null> {
+    let r: unknown;
+    try {
+      r = await this.api(refresh, "GET", "/api/amasser/sync", signal);
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
+        return null;
+      }
+      throw e;
+    }
+    const o = obj(r);
+    const m = o["conflictMode"];
+    return {
+      conflictMode: m === "mv" || m === "kfc" ? m : "keep",
+      syncNotes: o["syncNotes"] === true,
+    };
+  }
+
+  /**
+   * PutScores sends the casual record that MV has (at most 200 decks). The answer is in the
+   * order of the request. A server without the route gives null.
+   */
+  async putScores(
+    refresh: string,
+    items: { deckId: string; wins: number; losses: number }[],
+    signal?: AbortSignal,
+  ): Promise<{ mode: ConflictMode; results: ScoreAnswer[] } | null> {
+    let r: unknown;
+    try {
+      r = await this.api(refresh, "PUT", "/api/amasser/scores", signal, {
+        items: items.map((i) => ({ ...i, source: "mv" })),
+      });
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 404 || e.status === 405)) {
+        return null;
+      }
+      throw e;
+    }
+    const o = obj(r);
+    const m = o["mode"];
+    const list = arr(o["results"]);
+    const out: ScoreAnswer[] = items.map((item, i) => {
+      const x = obj(list[i]);
+      const res = str(x["result"]);
+      const a: ScoreAnswer = {
+        deckId: item.deckId,
+        result: results.includes(res) ? (res as SyncResult) : "invalid",
+      };
+      if (typeof x["wins"] === "number" && typeof x["losses"] === "number") {
+        a.wins = x["wins"];
+        a.losses = x["losses"];
+      }
+      return a;
+    });
+    return { mode: m === "mv" || m === "kfc" ? m : "keep", results: out };
   }
 
   /** Mine marks decks as the user's. A mark from Amasser has the source "amasser". */

@@ -1,0 +1,373 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import { defaults } from "../src/settings.ts";
+import type { RecordStatus } from "../src/record.ts";
+import type { Account } from "../src/types.ts";
+import { deckIds, mvDecks, rig } from "./fakes.ts";
+
+const kf = "https://decks.keyforge.cards/api/amasser";
+const scores = `${kf}/scores`;
+const mv = "https://www.keyforgegame.com";
+
+const account = (p: Partial<Account> & Pick<Account, "site" | "id">): Account => ({
+  username: p.id,
+  token: `tok-${p.id}`,
+  signedOut: false,
+  seen: 0,
+  ...p,
+});
+
+type Casual = Record<string, Record<string, unknown>>;
+
+const setup = async (
+  opts: { ids?: string[]; casual?: Casual; mode?: string; settings404?: boolean } = {},
+) => {
+  const r = rig();
+  const s = defaults();
+  s.targets.dok = false;
+  s.targets.kfc = true;
+  await r.store.setSettings(s);
+  await r.store.putAccount(account({ site: "mv", id: "u1", token: "good" }));
+  await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+  const ids = opts.ids ?? deckIds(3);
+  const casual: Casual = opts.casual ?? Object.fromEntries(ids.map((i) => [i, rec(1, 2)]));
+  mvDecks(
+    r.net,
+    "u1",
+    () => ids,
+    undefined,
+    () => casual,
+  );
+  r.net.on("GET", /\/api\/decks\/transfers/, () => ({ json: { data: [] } }));
+  r.net.on("POST", "https://login.keyforge.cards/api/extension/access", () => ({
+    json: { token: "acc", expiresIn: 900, user: { id: "k1", name: "Amy" } },
+  }));
+  r.net.on("GET", `${kf}/settings`, () => ({ json: { settings: null } }));
+  r.net.on("PUT", `${kf}/settings`, () => ({ json: {} }));
+  r.net.on("POST", `${kf}/mine`, () => ({ status: 204 }));
+  r.net.on("POST", `${kf}/unmine`, () => ({ status: 204 }));
+  r.net.on("GET", `${kf}/sync`, () =>
+    opts.settings404
+      ? { status: 404 }
+      : { json: { conflictMode: opts.mode ?? "keep", syncNotes: false } },
+  );
+  return { r, ids };
+};
+
+const rec = (wins: number, losses: number) => ({
+  casual_wins: wins,
+  casual_losses: losses,
+  wins: 99,
+  losses: 98,
+});
+
+const run = async (r: ReturnType<typeof rig>): Promise<void> => {
+  expect(r.engine.start("button")).toBe(true);
+  await r.engine.wait();
+};
+
+const status = async (r: ReturnType<typeof rig>) =>
+  (await r.store.meta<RecordStatus>("record.status"))!;
+
+const puts = (r: ReturnType<typeof rig>) =>
+  r.net.calls.filter((c) => c.method === "PUT" && c.url === scores);
+const writes = (r: ReturnType<typeof rig>) =>
+  r.net.calls.filter((c) => c.method === "POST" && c.url.endsWith("casual_scores/"));
+
+describe("the casual record", () => {
+  it("sends the casual numbers only, with source mv, never the organized play ones", async () => {
+    const { r } = await setup({ ids: ["a", "b"], casual: { a: rec(3, 4), b: rec(0, 0) } });
+    r.net.on("PUT", scores, (c) => ({
+      json: {
+        mode: "keep",
+        results: (c.body as { items: { deckId: string }[] }).items.map((i) => ({
+          deckId: i.deckId,
+          result: "ok",
+        })),
+      },
+    }));
+    await run(r);
+    expect(puts(r)).toHaveLength(1);
+    expect(puts(r)[0]!.body).toEqual({
+      items: [
+        { deckId: "a", source: "mv", wins: 3, losses: 4 },
+        { deckId: "b", source: "mv", wins: 0, losses: 0 },
+      ],
+    });
+    expect(await status(r)).toMatchObject({ ok: 2, decks: 2, mode: "keep", unavailable: false });
+    expect(writes(r)).toHaveLength(0);
+  });
+
+  it("skips a deck with a missing, partial or bad casual field", async () => {
+    const { r } = await setup({
+      ids: ["a", "b", "c", "d"],
+      casual: {
+        a: rec(1, 1),
+        b: { casual_wins: 5 },
+        c: { casual_wins: -1, casual_losses: 2 },
+        d: { casual_wins: "7", casual_losses: 2 },
+      },
+    });
+    r.net.on("PUT", scores, () => ({ json: { mode: "keep", results: [] } }));
+    await run(r);
+    expect((puts(r)[0]!.body as { items: unknown[] }).items).toHaveLength(1);
+  });
+
+  it("records unavailable and calls nothing when the list has no casual field", async () => {
+    const { r } = await setup({ casual: {} });
+    await run(r);
+    expect(puts(r)).toHaveLength(0);
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(0);
+    expect(r.net.calls.filter((c) => /\/api\/decks\/v2\//.test(c.url))).toHaveLength(0);
+    expect(await status(r)).toMatchObject({ unavailable: true, pushed: 0 });
+    expect((await r.store.status()).error).toBe("");
+  });
+
+  it("sends in batches of 200", async () => {
+    const ids = deckIds(450);
+    const { r } = await setup({ ids, casual: Object.fromEntries(ids.map((i) => [i, rec(1, 1)])) });
+    r.net.on("PUT", scores, (c) => ({
+      json: {
+        mode: "keep",
+        results: (c.body as { items: { deckId: string }[] }).items.map((i) => ({
+          deckId: i.deckId,
+          result: "same",
+        })),
+      },
+    }));
+    await run(r);
+    expect(puts(r).map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([
+      200, 200, 50,
+    ]);
+    expect(await status(r)).toMatchObject({ same: 450, decks: 450 });
+  });
+
+  it("writes the pushed numbers to MV, absolute, with both tokens", async () => {
+    const { r } = await setup({
+      ids: ["a", "b"],
+      casual: { a: rec(1, 1), b: rec(2, 2) },
+      mode: "kfc",
+    });
+    r.net.on("PUT", scores, () => ({
+      json: {
+        mode: "kfc",
+        results: [
+          { deckId: "a", result: "push", wins: 9, losses: 8 },
+          { deckId: "b", result: "same" },
+        ],
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
+    await run(r);
+    const w = writes(r);
+    expect(w).toHaveLength(1);
+    expect(w[0]!.url).toBe(`${mv}/api/users/v2/u1/decks/a/casual_scores/`);
+    expect(w[0]!.body).toEqual({ wins: 9, losses: 8 });
+    expect(w[0]!.auth).toBe("Token good");
+    expect(w[0]!.xauth).toBe("Token good");
+    expect(await status(r)).toMatchObject({ pushed: 1, same: 1, mode: "kfc" });
+  });
+
+  it("counts a kept conflict and writes nothing", async () => {
+    const { r } = await setup({ ids: ["a"], casual: { a: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: { mode: "keep", results: [{ deckId: "a", result: "kept", wins: 5, losses: 5 }] },
+    }));
+    await run(r);
+    expect(writes(r)).toHaveLength(0);
+    expect(await status(r)).toMatchObject({ kept: 1, pushed: 0 });
+  });
+
+  it("marks an unknown deck as mine and asks once more", async () => {
+    const { r } = await setup({ ids: ["a", "b"], casual: { a: rec(1, 1), b: rec(1, 1) } });
+    let n = 0;
+    r.net.on("PUT", scores, (c) => {
+      n++;
+      const items = (c.body as { items: { deckId: string }[] }).items;
+      return {
+        json: {
+          mode: "keep",
+          results: items.map((i) => ({
+            deckId: i.deckId,
+            result: i.deckId === "a" && n === 1 ? "unknown" : n === 1 ? "ok" : "still",
+          })),
+        },
+      };
+    });
+    const mine = r.net.calls.length;
+    await run(r);
+    expect(puts(r)).toHaveLength(2);
+    expect(
+      (puts(r)[1]!.body as { items: { deckId: string }[] }).items.map((i) => i.deckId),
+    ).toEqual(["a"]);
+    expect(r.net.calls.slice(mine).some((c) => c.url === `${kf}/mine`)).toBe(true);
+    const st = await status(r);
+    expect(st.ok).toBe(1);
+    expect(st.invalid).toBe(1);
+  });
+
+  it("counts an unknown deck that stays unknown and does not loop", async () => {
+    const { r } = await setup({ ids: ["a"], casual: { a: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: { mode: "keep", results: [{ deckId: "a", result: "unknown" }] },
+    }));
+    await run(r);
+    expect(puts(r)).toHaveLength(2);
+    expect(await status(r)).toMatchObject({ unknown: 1 });
+  });
+
+  it("skips an invalid answer", async () => {
+    const { r } = await setup({ ids: ["a"], casual: { a: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: { mode: "keep", results: [{ deckId: "a", result: "invalid" }] },
+    }));
+    await run(r);
+    expect(await status(r)).toMatchObject({ invalid: 1 });
+    expect(writes(r)).toHaveLength(0);
+  });
+
+  it("does nothing on a server without the route", async () => {
+    const { r } = await setup({ settings404: true });
+    await run(r);
+    expect(puts(r)).toHaveLength(0);
+    expect(await status(r)).toMatchObject({ unsupported: true });
+    expect((await r.store.status()).error).toBe("");
+  });
+
+  it("reads the settings at each run", async () => {
+    const { r } = await setup();
+    r.net.on("PUT", scores, () => ({ json: { mode: "keep", results: [] } }));
+    await run(r);
+    await run(r);
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+  });
+
+  it("doubles the wait on a 429, gives up after three tries and leaves the rest", async () => {
+    const { r } = await setup({ ids: ["a", "b"], casual: { a: rec(1, 1), b: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: {
+        mode: "kfc",
+        results: [
+          { deckId: "a", result: "push", wins: 2, losses: 2 },
+          { deckId: "b", result: "push", wins: 2, losses: 2 },
+        ],
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ status: 429, headers: { "retry-after": "1" } }));
+    await run(r);
+    expect(writes(r)).toHaveLength(3);
+    expect(await status(r)).toMatchObject({ pushed: 0, deferred: 2 });
+  });
+
+  it("writes at most 50 decks in a run", async () => {
+    const ids = deckIds(60);
+    const { r } = await setup({
+      ids,
+      casual: Object.fromEntries(ids.map((i) => [i, rec(1, 1)])),
+      mode: "kfc",
+    });
+    r.net.on("PUT", scores, (c) => ({
+      json: {
+        mode: "kfc",
+        results: (c.body as { items: { deckId: string }[] }).items.map((i) => ({
+          deckId: i.deckId,
+          result: "push",
+          wins: 5,
+          losses: 5,
+        })),
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
+    await run(r);
+    expect(writes(r)).toHaveLength(50);
+    expect(await status(r)).toMatchObject({ pushed: 50, deferred: 10 });
+  });
+
+  it("signs the MV account out when MV refuses a write", async () => {
+    const { r } = await setup({ ids: ["a", "b"], casual: { a: rec(1, 1), b: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: {
+        mode: "kfc",
+        results: [
+          { deckId: "a", result: "push", wins: 2, losses: 2 },
+          { deckId: "b", result: "push", wins: 2, losses: 2 },
+        ],
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ status: 401 }));
+    await run(r);
+    expect(writes(r)).toHaveLength(1);
+    const a = (await r.store.accounts("mv")).find((x) => x.id === "u1");
+    expect(a?.signedOut).toBe(true);
+  });
+
+  it("does not run without a kf.c account, with kf.c off, or for one account", async () => {
+    const a = await setup();
+    await a.r.store.signOut("kfc", "k1", "refresh");
+    await run(a.r);
+    expect(puts(a.r)).toHaveLength(0);
+    const b = await setup();
+    const s = defaults();
+    s.targets.dok = false;
+    s.targets.kfc = false;
+    await b.r.store.setSettings(s);
+    await run(b.r);
+    expect(puts(b.r)).toHaveLength(0);
+    expect(b.r.net.count("GET", `${kf}/sync`)).toBe(0);
+  });
+
+  it("keeps note text, names and tokens out of the log", async () => {
+    const { r } = await setup({ ids: ["a"], casual: { a: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: { mode: "kfc", results: [{ deckId: "a", result: "push", wins: 2, losses: 2 }] },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
+    await run(r);
+    const text = JSON.stringify(await r.store.log());
+    expect(text).not.toContain("good");
+    expect(text).not.toContain("refresh");
+    expect(text).toMatch(/Record sync/);
+  });
+});
+
+describe("the list cursor for the record", () => {
+  const big = async (total: number) => {
+    const ids = deckIds(total);
+    const s = await setup({ ids, casual: Object.fromEntries(ids.map((i) => [i, rec(1, 1)])) });
+    s.r.net.on("PUT", scores, (c) => ({
+      json: {
+        mode: "keep",
+        results: (c.body as { items: { deckId: string }[] }).items.map((i) => ({
+          deckId: i.deckId,
+          result: "same",
+        })),
+      },
+    }));
+    return s;
+  };
+  const pages = (r: ReturnType<typeof rig>) =>
+    r.net.calls
+      .filter((c) => c.method === "GET" && /\/decks\/\?page=/.test(c.url))
+      .map((c) => Number(new URL(c.url).searchParams.get("page")));
+
+  it("reads at most 8 more pages in a run and goes on in the next", async () => {
+    const { r } = await big(1500);
+    await run(r);
+    // 60 pages exist; the first sync of a new account reads them all, so count the second run
+    const before = pages(r).length;
+    await run(r);
+    const second = pages(r).slice(before);
+    expect(second).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(10);
+    const st = await status(r);
+    expect(st.decks).toBeGreaterThan(0);
+    expect(st.decks).toBeLessThanOrEqual(1500);
+  });
+
+  it("wraps to the first page after the last one", async () => {
+    const { r } = await big(60);
+    await run(r);
+    await run(r);
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(1);
+  });
+});
