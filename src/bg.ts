@@ -1,5 +1,6 @@
 import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
+import { chunkedSleep } from "./keepalive.ts";
 import { MvPacer } from "./mvpace.ts";
 import { readMvSyncStatus } from "./record.ts";
 import { desktopEngine } from "./engine/scan.ts";
@@ -128,8 +129,13 @@ const engineMvToken = async (): Promise<string | null> => {
   }
 };
 
+// A wait of the queue can be long (a 429 doubles it up to 2 min). A timer does
+// not keep the service worker alive, so the wait is in steps of 20 s with an
+// extension API call after each step. A signal ends the wait (Cancel).
+const keepAlive = chunkedSleep(() => chrome.runtime.getPlatformInfo());
+
 // The one MV pace: the sync engine and the scan queue take their turns at it.
-const mvPacer = new MvPacer(Date.now, (ms) => keepAlive(ms));
+const mvPacer = new MvPacer(Date.now, keepAlive);
 
 const engine = new Engine({
   store,
@@ -162,16 +168,6 @@ const kfcToken = async (): Promise<string> => {
     throw new AuthError(401, `${amasserBase}/`, null);
   }
   return a.token;
-};
-
-// A wait of the queue can be long (a 429 doubles it up to 2 min). A timer does
-// not keep the service worker alive, so the wait is in steps of 20 s with an
-// extension API call after each step.
-const keepAlive = async (ms: number): Promise<void> => {
-  for (let left = ms; left > 0; left -= 20_000) {
-    await sleep(Math.min(left, 20_000));
-    await chrome.runtime.getPlatformInfo();
-  }
 };
 
 const scanAccount = scanAccountReader({

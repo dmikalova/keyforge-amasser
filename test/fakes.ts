@@ -149,7 +149,11 @@ export interface Rig {
   pacer: MvPacer;
 }
 
-export const rig = (limits: { base: number; max: number } = { base: 0, max: 0 }): Rig => {
+export const rig = (
+  limits: { base: number; max: number } = { base: 0, max: 0 },
+  /** The sleep of the MV pace: the default ends at once; a test can give a real one. */
+  pacerSleep: (ms: number, signal?: AbortSignal) => Promise<void> = () => Promise.resolve(),
+): Rig => {
   const kv = new MemoryKV();
   const store = new Store(kv);
   const net = new FakeFetch();
@@ -160,9 +164,9 @@ export const rig = (limits: { base: number; max: number } = { base: 0, max: 0 })
   const noAccess = new Set<string>();
   const pacer = new MvPacer(
     () => clock,
-    (ms) => {
+    (ms, signal) => {
       clock += ms;
-      return Promise.resolve();
+      return pacerSleep(ms, signal);
     },
     limits,
   );

@@ -355,17 +355,21 @@ export class Engine {
   }
 
   /**
-   * NotesDue reports whether this sync copies the notes: always for the Sync
-   * button and a settings change, else once in each notes period.
+   * Due tells whether a step that has a period runs now: always for the person's own sync (the
+   * button, a settings change, a sign-in), else once in each period.
    */
-  /** Due tells whether a step that has a period runs now: always for the person's own sync. */
   private async due(key: string, period: number, reason: SyncReason): Promise<boolean> {
-    if (reason === "button" || reason === "settings") {
+    if (reason === "button" || reason === "settings" || reason === "signin") {
       return true;
     }
     const last = await this.d.store.meta<number>(key);
     return last === undefined || this.d.now() - last >= period;
   }
+
+  /**
+   * NotesDue reports whether this sync copies the notes: always for the Sync
+   * button and a settings change, else once in each notes period.
+   */
 
   private async notesDue(reason: SyncReason): Promise<boolean> {
     if (reason === "button" || reason === "settings") {
@@ -475,14 +479,18 @@ export class Engine {
       }
       // The record walk and the MV note step are slow and use MV a lot: a scan never starts
       // them, and otherwise each runs at most once in its period unless the person asked.
+      // A step that was skipped (no kf.c account, no MV access...) did not run, so it keeps no
+      // period: connecting or granting access later makes it run at the next sync.
       if (only === "" && reason !== "scan") {
         if (await this.due(recordLastKey, this.p.record, reason)) {
-          await this.recordSync(settings, signal);
-          await store.setMeta(recordLastKey, now());
+          if (await this.recordSync(settings, signal)) {
+            await store.setMeta(recordLastKey, now());
+          }
         }
         if (await this.due(mvNotesLastKey, this.p.mvNotes, reason)) {
-          await this.mvNotesSync(settings, signal);
-          await store.setMeta(mvNotesLastKey, now());
+          if (await this.mvNotesSync(settings, signal)) {
+            await store.setMeta(mvNotesLastKey, now());
+          }
         }
       }
       if (
@@ -652,7 +660,10 @@ export class Engine {
         return r;
       } catch (e) {
         if (e instanceof HttpError && e.status === 429 && attempt < 3) {
+          // The whole extension slows down (the scan queue too), and the retry takes its turn.
+          this.d.pacer.slow(e.retryAfterMs);
           await this.pause(this.p.mvRetry, signal, "Master Vault: waiting for the rate limit");
+          await this.d.pacer.turn(signal);
           continue;
         }
         throw e;
@@ -1227,14 +1238,14 @@ export class Engine {
    * kf.c, and writes to MV what kf.c says. The list pages the run read give the decks for free;
    * a cursor reads a few more pages each run, so that a big collection is covered over runs.
    */
-  private async recordSync(settings: Settings, signal: AbortSignal): Promise<void> {
+  private async recordSync(settings: Settings, signal: AbortSignal): Promise<boolean> {
     const { store } = this.d;
     const ka = (await store.accounts("kfc")).find((x) => !x.signedOut);
     const why = await this.recordSkip(settings, ka !== undefined);
     if (why !== "" || ka === undefined) {
       // A skipped run says so: the status must not keep an old success.
       await store.setMeta(recordKey, { ...emptyRecord(), at: this.d.now(), skipped: why });
-      return;
+      return false;
     }
     const mvs = (await store.accounts("mv")).filter(
       (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
@@ -1275,6 +1286,7 @@ export class Engine {
         throw e;
       }
     });
+    return true;
   }
 
   /**
@@ -1327,13 +1339,13 @@ export class Engine {
    * keeps no note text and no hash: the text lives in the call only. It runs before the DoK
    * notes step, so a note of MV reaches DoK in the same run.
    */
-  private async mvNotesSync(settings: Settings, signal: AbortSignal): Promise<void> {
+  private async mvNotesSync(settings: Settings, signal: AbortSignal): Promise<boolean> {
     const { store } = this.d;
     const ka = (await store.accounts("kfc")).find((x) => !x.signedOut);
     const why = await this.recordSkip(settings, ka !== undefined);
     if (why !== "" || ka === undefined) {
       await store.setMeta(mvNotesKey, { ...emptyNotes(), at: this.d.now(), skipped: why });
-      return;
+      return false;
     }
     const mvs = (await store.accounts("mv")).filter(
       (x) => !x.signedOut && !settings.off.includes(accountKey(x)),
@@ -1353,6 +1365,7 @@ export class Engine {
         throw e;
       }
     });
+    return true;
   }
 
   /** MvNotesRun reads the notes of the next decks of each account and stores the status. */
@@ -1435,6 +1448,7 @@ export class Engine {
     const key = `record.cursor.${a.id}`;
     const failKey = `record.fail.${a.id}`;
     let page = Math.max(1, (await store.meta<number>(key)) ?? 1);
+    let failed = await store.meta<{ page: number; n: number }>(failKey);
     let wrapped = false;
     let reads = 0;
     try {
@@ -1459,6 +1473,11 @@ export class Engine {
         try {
           r = await this.mvPage(a, page, signal);
           this.d.pacer.fast();
+          if (failed !== undefined && failed.page === page) {
+            // The page reads fine again: a later chance failure starts counting from one.
+            failed = undefined;
+            await store.setMeta(failKey, { page: 0, n: 0 });
+          }
         } catch (e) {
           if (e instanceof HttpError && e.status === 429) {
             this.d.pacer.slow(e.retryAfterMs);
@@ -1470,13 +1489,14 @@ export class Engine {
             break;
           }
           if (!signal.aborted) {
-            const was = await store.meta<{ page: number; n: number }>(failKey);
-            const n = was !== undefined && was.page === page ? was.n + 1 : 1;
+            const n = failed !== undefined && failed.page === page ? failed.n + 1 : 1;
             if (n >= recordFailTries) {
+              failed = undefined;
               await store.setMeta(failKey, { page: 0, n: 0 });
               page++;
             } else {
-              await store.setMeta(failKey, { page, n });
+              failed = { page, n };
+              await store.setMeta(failKey, failed);
             }
           }
           throw e;

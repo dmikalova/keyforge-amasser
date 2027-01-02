@@ -26,9 +26,10 @@ const setup = async (
     mode?: string;
     settings404?: boolean;
     limits?: { base: number; max: number };
+    pacerSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   } = {},
 ) => {
-  const r = rig(opts.limits);
+  const r = rig(opts.limits, opts.pacerSleep);
   const s = defaults();
   s.targets.dok = false;
   s.targets.kfc = true;
@@ -643,5 +644,117 @@ describe("the shared MV pace in the record sync", () => {
     await run(r);
     expect(r.pacer.wait).toBe(5_000);
     expect(await status(r)).toMatchObject({ pushed: 1 });
+  });
+});
+
+describe("a skipped step keeps no period", () => {
+  it("runs at the next background sync after kf.c is connected", async () => {
+    const { r } = await setup({ ids: deckIds(3), casual: {} });
+    await r.store.signOut("kfc", "k1", "refresh");
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    expect(await status(r)).toMatchObject({ skipped: "no keyforge.cards account is connected" });
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(0);
+    // five minutes later the person connects kf.c; the next background sync runs the steps
+    await r.store.putAccount(account({ site: "kfc", id: "k1", token: "refresh" }));
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+    expect(await status(r)).toMatchObject({ skipped: "", unavailable: true });
+    // now the period holds
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+  });
+
+  it("runs at the next background sync after MV access is granted", async () => {
+    const { r } = await setup({ ids: deckIds(3), casual: {} });
+    r.noAccess.add("mv");
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    r.noAccess.delete("mv");
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    expect(await status(r)).toMatchObject({ skipped: "" });
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(2);
+  });
+
+  it("always runs after a sign-in, and a step that ran and failed keeps its period", async () => {
+    const { r } = await setup({ ids: deckIds(3), casual: {} });
+    r.net.handlers.unshift((c) => (c.url === `${kf}/sync` ? { status: 500 } : undefined));
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    const calls = r.net.count("GET", `${kf}/sync`);
+    expect(calls).toBeGreaterThan(0);
+    expect(r.engine.start("alarm")).toBe(true);
+    await r.engine.wait();
+    expect(r.net.count("GET", `${kf}/sync`)).toBe(calls);
+    expect(r.engine.start("signin")).toBe(true);
+    await r.engine.wait();
+    expect(r.net.count("GET", `${kf}/sync`)).toBeGreaterThan(calls);
+  });
+});
+
+describe("a 429 on a list page of the record walk", () => {
+  it("slows the shared pace and takes a turn before the retry", async () => {
+    const ids = deckIds(75);
+    const { r } = await setup({
+      ids,
+      casual: Object.fromEntries(ids.map((i) => [i, rec(1, 1)])),
+      limits: { base: 5_000, max: 120_000 },
+    });
+    r.net.on("PUT", scores, () => ({ json: { mode: "keep", results: [] } }));
+    await run(r);
+    const waits: number[] = [];
+    const turn = r.pacer.turn.bind(r.pacer);
+    r.pacer.turn = (signal) => {
+      waits.push(r.pacer.wait);
+      return turn(signal);
+    };
+    const slowed: (number | null)[] = [];
+    const slow = r.pacer.slow.bind(r.pacer);
+    r.pacer.slow = (ms) => {
+      slowed.push(ms);
+      slow(ms);
+    };
+    let limited = 1;
+    r.net.handlers.unshift((c) =>
+      c.method === "GET" && /\/users\/v2\/u1\/decks\/\?page=2&/.test(c.url) && limited-- > 0
+        ? { status: 429, headers: { "retry-after": "7" } }
+        : undefined,
+    );
+    await r.store.setMeta("record.cursor.u1", 2);
+    await run(r);
+    expect(slowed).toContain(7_000);
+    // the turn of the retry comes after the slow-down: the wait of that turn is the doubled one
+    expect(waits.some((w) => w >= 10_000)).toBe(true);
+  });
+});
+
+describe("the failure count of a list page", () => {
+  it("starts again from one after the page read fine", async () => {
+    const { r } = await setup({
+      ids: deckIds(300),
+      casual: Object.fromEntries(deckIds(300).map((i) => [i, rec(1, 1)])),
+    });
+    r.net.on("PUT", scores, () => ({ json: { mode: "keep", results: [] } }));
+    await run(r);
+    let broken = true;
+    r.net.handlers.unshift((c) =>
+      broken && c.method === "GET" && /\/users\/v2\/u1\/decks\/\?page=5&/.test(c.url)
+        ? { status: 500 }
+        : undefined,
+    );
+    await r.store.setMeta("record.cursor.u1", 5);
+    await run(r); // fails once: n = 1
+    broken = false;
+    await run(r); // reads fine: the count is cleared
+    expect(await r.store.meta("record.fail.u1")).toEqual({ page: 0, n: 0 });
+    broken = true;
+    await r.store.setMeta("record.cursor.u1", 5);
+    await run(r); // fails: n = 1 again (was 2 without the clear)
+    await r.store.setMeta("record.cursor.u1", 5);
+    await run(r); // fails: n = 2, so page 5 is not passed (it would be, with the old count)
+    expect(await r.store.meta<number>("record.cursor.u1")).toBe(5);
   });
 });
