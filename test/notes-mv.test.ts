@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { defaults } from "../src/settings.ts";
-import type { NotesStatus } from "../src/record.ts";
+import { readMvSyncStatus, type NotesStatus } from "../src/record.ts";
 import type { Account } from "../src/types.ts";
 import { deckIds, mvDecks, rig } from "./fakes.ts";
 
@@ -299,5 +299,22 @@ describe("MV notes", () => {
     expect(r.engine.start("button", "mv:u1")).toBe(true);
     await r.engine.wait();
     expect(reads(r)).toHaveLength(0);
+  });
+});
+
+describe("the status lines of the notes", () => {
+  it("says the notes are off, then reads the counts", async () => {
+    const { r } = await setup({
+      ids: ["a"],
+      syncNotes: true,
+      notes: { a: [{ id: "n", text: "t" }] },
+    });
+    r.net.on("PUT", putUrl, answer("ok"));
+    await run(r);
+    const s = await readMvSyncStatus(r.store);
+    expect(s.lines.at(-1)).toBe(
+      "Notes: 1 deck read from Master Vault, 1 new on keyforge.cards, 0 already the same, 0 written to Master Vault.",
+    );
+    expect(JSON.stringify(s)).not.toContain('"t"');
   });
 });

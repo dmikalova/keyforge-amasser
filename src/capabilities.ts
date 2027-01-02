@@ -13,4 +13,5 @@ export const capabilities: readonly string[] = [
   "import-archivist",
   "scan-account",
   "scan-edit-location",
+  "mv-record-sync",
 ];

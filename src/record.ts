@@ -461,3 +461,82 @@ export const addNotes = (a: NotesStatus, b: NotesStatus): NotesStatus => ({
   unsupported: a.unsupported || b.unsupported,
   error: a.error === "" ? b.error : a.error,
 });
+
+/** What the page of the status shows: plain words, no deck, note or token. */
+export interface MvSyncStatus {
+  /** The last record sync, or null if it never ran. */
+  record: RecordStatus | null;
+  /** The last MV note sync, or null if it never ran (it is off unless the person opted in). */
+  notes: NotesStatus | null;
+  /** The lines to show, in plain words, the most important first. */
+  lines: string[];
+}
+
+const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/** DescribeRecord gives the plain-word lines of the record status. */
+export const describeRecord = (st: RecordStatus | null, notes: NotesStatus | null): string[] => {
+  const lines: string[] = [];
+  if (st === null) {
+    lines.push("The record sync of Master Vault has not run yet.");
+  } else if (st.unsupported) {
+    lines.push("keyforge.cards does not support the record sync yet, so no record was sent.");
+  } else if (st.unavailable) {
+    lines.push(
+      "Scores unavailable: Master Vault did not give the casual wins and losses in its deck " +
+        "list, so no scores were sent or changed on either site.",
+    );
+  } else {
+    lines.push(
+      `Scores: ${plural(st.decks, "deck", "decks")} read from Master Vault, ` +
+        `${st.ok} new on keyforge.cards, ${st.same} already the same, ` +
+        `${st.pushed} written to Master Vault.`,
+    );
+    if (st.kept > 0) {
+      lines.push(
+        `${plural(st.kept, "deck has", "decks have")} different scores on the two sites. ` +
+          "Nothing was changed: pick a winner in the settings on keyforge.cards.",
+      );
+    }
+    if (st.unknown > 0) {
+      lines.push(`${plural(st.unknown, "deck is", "decks are")} not yours on keyforge.cards yet.`);
+    }
+    if (st.invalid > 0) {
+      lines.push(`${plural(st.invalid, "deck was", "decks were")} skipped as invalid.`);
+    }
+    if (st.deferred > 0) {
+      lines.push(`${st.deferred} to write to Master Vault at the next sync.`);
+    }
+  }
+  if (st !== null && st.error !== "") {
+    lines.push(st.error + ".");
+  }
+  if (notes === null) {
+    lines.push("Notes: not synced. Turn on the note sync in the settings on keyforge.cards.");
+  } else if (notes.off) {
+    lines.push("Notes: not synced. Turn on the note sync in the settings on keyforge.cards.");
+  } else if (notes.unsupported) {
+    lines.push("keyforge.cards does not support the note sync yet.");
+  } else {
+    lines.push(
+      `Notes: ${plural(notes.read, "deck", "decks")} read from Master Vault, ` +
+        `${notes.ok} new on keyforge.cards, ${notes.same} already the same, ` +
+        `${notes.pushed} written to Master Vault` +
+        (notes.kept > 0 ? `, ${plural(notes.kept, "conflict", "conflicts")} kept` : "") +
+        ".",
+    );
+    if (notes.error !== "") {
+      lines.push(notes.error + ".");
+    }
+  }
+  return lines;
+};
+
+/** ReadMvSyncStatus reads the stored results of the last runs (the MV_SYNC_STATUS answer). */
+export const readMvSyncStatus = async (store: {
+  meta<T>(name: string): Promise<T | undefined>;
+}): Promise<MvSyncStatus> => {
+  const record = (await store.meta<RecordStatus>("record.status")) ?? null;
+  const notes = (await store.meta<NotesStatus>("record.notes")) ?? null;
+  return { record, notes, lines: describeRecord(record, notes) };
+};

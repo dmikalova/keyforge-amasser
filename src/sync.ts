@@ -3,6 +3,7 @@ import { redact } from "./redact.ts";
 import { mergeNote, mergeTags } from "./merge.ts";
 import {
   addNotes,
+  emptyRecord,
   type NotesStatus,
   sendNotes,
   sendScores,
@@ -1206,13 +1207,25 @@ export class Engine {
     const ok = new Set(mvs.filter((x) => !x.signedOut).map((x) => x.id));
     const sources = [...this.casual.values()].filter((x) => ok.has(x.account.id));
     await this.each(ka, signal, async () => {
-      const st = await sendScores(
-        this.recordEnv(ka.token, "record", signal),
-        sources,
-        !this.casualSeen && this.readPages.size > 0,
-      );
-      this.notesOn = st.syncNotes;
-      await store.setMeta(recordKey, st);
+      try {
+        const st = await sendScores(
+          this.recordEnv(ka.token, "record", signal),
+          sources,
+          !this.casualSeen && this.readPages.size > 0,
+        );
+        this.notesOn = st.syncNotes;
+        await store.setMeta(recordKey, st);
+      } catch (e) {
+        // The status must not keep showing an old good run; the log has the error of the run.
+        if (!signal.aborted) {
+          await store.setMeta(recordKey, {
+            ...emptyRecord(),
+            at: this.d.now(),
+            error: "The last record sync failed: see the sync log",
+          });
+        }
+        throw e;
+      }
     });
   }
 

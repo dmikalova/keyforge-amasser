@@ -127,6 +127,7 @@ export type Request =
   | { type: "SCAN_DISMISS_ALL" }
   | { type: "SCAN_SET_LOCATION"; id: unknown; text: unknown }
   | { type: "SCAN_STATUS" }
+  | { type: "MV_SYNC_STATUS" }
   | { type: "SCAN_REFRESH_ACCOUNT" }
   | { type: "SCAN_SETTINGS"; settings?: unknown }
   | { type: "IMPORT_ARCHIVIST_PARSE"; text: unknown; separator?: unknown }

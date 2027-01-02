@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { defaults } from "../src/settings.ts";
-import type { RecordStatus } from "../src/record.ts";
+import { readMvSyncStatus, type RecordStatus } from "../src/record.ts";
 import type { Account } from "../src/types.ts";
 import { deckIds, mvDecks, rig } from "./fakes.ts";
 
@@ -369,5 +369,69 @@ describe("the list cursor for the record", () => {
     await run(r);
     await run(r);
     expect(await r.store.meta<number>("record.cursor.u1")).toBe(1);
+  });
+});
+
+describe("the status of the MV sync", () => {
+  it("says in plain words that the scores were unavailable", async () => {
+    const { r } = await setup({ casual: {} });
+    await run(r);
+    const s = await readMvSyncStatus(r.store);
+    expect(s.record).toMatchObject({ unavailable: true });
+    expect(s.lines[0]).toMatch(
+      /^Scores unavailable: Master Vault did not give the casual wins and losses/,
+    );
+    expect(s.lines[0]).toContain("no scores were sent or changed");
+  });
+
+  it("gives counts, the conflict line and the off note line", async () => {
+    const { r } = await setup({
+      ids: ["a", "b", "c"],
+      casual: { a: rec(1, 1), b: rec(1, 1), c: rec(1, 1) },
+      mode: "kfc",
+    });
+    r.net.on("PUT", scores, () => ({
+      json: {
+        mode: "kfc",
+        results: [
+          { deckId: "a", result: "push", wins: 5, losses: 5 },
+          { deckId: "b", result: "kept" },
+          { deckId: "c", result: "ok" },
+        ],
+      },
+    }));
+    r.net.on("POST", /casual_scores\/$/, () => ({ json: {} }));
+    await run(r);
+    const s = await readMvSyncStatus(r.store);
+    expect(s.lines[0]).toBe(
+      "Scores: 3 decks read from Master Vault, 1 new on keyforge.cards, 0 already the same, 1 written to Master Vault.",
+    );
+    expect(s.lines[1]).toContain("1 deck has different scores on the two sites");
+    expect(s.lines.at(-1)).toContain("Notes: not synced");
+    expect(s.notes).toBeNull();
+  });
+
+  it("has nothing before a first run", async () => {
+    const { r } = await setup();
+    const s = await readMvSyncStatus(r.store);
+    expect(s.record).toBeNull();
+    expect(s.lines[0]).toContain("has not run yet");
+  });
+
+  it("does not keep an old good status when the record sync fails", async () => {
+    const { r } = await setup({ ids: ["a"], casual: { a: rec(1, 1) } });
+    r.net.on("PUT", scores, () => ({
+      json: { mode: "keep", results: [{ deckId: "a", result: "ok" }] },
+    }));
+    await run(r);
+    expect((await status(r)).ok).toBe(1);
+    r.net.handlers.unshift((c) =>
+      c.method === "PUT" && c.url === scores ? { status: 500 } : undefined,
+    );
+    await run(r);
+    const st = await status(r);
+    expect(st.ok).toBe(0);
+    expect(st.error).toContain("failed");
+    expect(JSON.stringify(st)).not.toContain("refresh");
   });
 });

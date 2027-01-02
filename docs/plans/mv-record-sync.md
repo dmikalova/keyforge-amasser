@@ -75,3 +75,12 @@ off (or a `403 notes_off`, which is not a sign-out of kf.c) ends the step with n
   counts only (`record.notes`).
 - **Order:** the record step, then this step, then the DoK notes step, so an MV note reaches DoK
   in the same run through the note of kf.c.
+
+## Status surface (slice 3)
+
+`MV_SYNC_STATUS` (allowed from the settings page like the other page requests) returns
+`{record, notes, lines}`: the stored `record.status` and `record.notes` (counts and fixed texts
+only) and `lines` in plain words. When the list had no casual field the first line says "Scores
+unavailable: Master Vault did not give the casual wins and losses in its deck list, so no scores
+were sent or changed on either site." A failed record sync replaces an old good status with an
+error text, so the page never shows a stale success. Capability: `mv-record-sync`.

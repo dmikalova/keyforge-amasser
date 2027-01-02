@@ -1,5 +1,6 @@
 import { accessAll, hasAccess, isOptionalSite, syncScripts } from "./access.ts";
 import { build } from "./build.ts";
+import { readMvSyncStatus } from "./record.ts";
 import { desktopEngine } from "./engine/scan.ts";
 import { AuthError, type Fetch, HttpError, sleep } from "./http.ts";
 import { scanAccountReader } from "./scan/account.ts";
@@ -678,6 +679,8 @@ const handle = async (r: Request): Promise<unknown> => {
       return scanEngine.refreshAccount();
     case "SCAN_STATUS":
       return scanEngine.status();
+    case "MV_SYNC_STATUS":
+      return readMvSyncStatus(store);
     case "IMPORT_ARCHIVIST_PARSE":
       return importEngineApi.parse(r.text, r.separator);
     case "IMPORT_ARCHIVIST_START":

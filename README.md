@@ -15,6 +15,7 @@ An unofficial browser extension for [Chrome](https://chromewebstore.google.com/d
 - The deck transfers of Master Vault show the decks that you traded away. A setting for each site removes these decks from DoK, TCO or keyforge.cards. The settings are off by default.
 - Several accounts on each site. The settings page maps the Master Vault accounts to each target account. If one account signs out, the sync of the other accounts goes on, and the Sync page shows "Sign in again" for that account.
 - Notes and tags sync between DoK and keyforge.cards. If only one site changed a note, its note wins. If both changed it, a setting picks the site. Tags merge as a union, and a tag that one site removed goes. DoK tags need a DoK Patreon tier.
+- The casual wins and losses of your Master Vault decks sync with keyforge.cards, and you pick on keyforge.cards which site wins when they differ. Notes sync between Master Vault and keyforge.cards too, only if you turn that on. The Sync page shows the last run in plain words.
 - Syncs run in the background. The toolbar button opens the Sync page on amasser.keyforge.cards; the page can be closed during a sync. A sync can be cancelled.
 - Syncs can run each day, on a deck scan in Master Vault, and on a Master Vault page load at most once each 30 minutes.
 - Links to DoK and keyforge.cards on the Master Vault deck pages.
@@ -41,7 +42,7 @@ Download the extension from the [Chrome Web Store](https://chromewebstore.google
 ## Privacy and Permissions
 
 - Authentication for each site uses the existing browser sessions for each site. The tokens stay in the extension. Amasser sends a token only to its own site.
-- keyforge.cards gets only the deck IDs, the notes and tags (if notes sync is on), the settings, and the account names and IDs of the mapping.
+- keyforge.cards gets only the deck IDs, the notes and tags (if notes sync is on), the casual wins and losses of your decks, the Master Vault notes (only if the note sync is on), the settings, and the account names and IDs of the mapping.
 - The keyforge.cards sign-in is a token that the keyforge.cards account page can revoke.
 - Data can be cleared by the user at any time or by uninstalling the extension.
 
