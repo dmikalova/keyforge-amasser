@@ -3672,3 +3672,55 @@ describe("the bridge of the Archivist", () => {
     expect((await e.queue()).map((i) => i.slot)).toEqual(["B100", "B101"]);
   });
 });
+
+describe("an item in error stays editable (scan round 3, D)", () => {
+  it("keeps the location text on an error item and writes it when Retry resolves the deck", async () => {
+    let fail = true;
+    const w = world((c) =>
+      fail ? { kind: "error", status: 500, retryAfterMs: null } : created(c),
+    );
+    const asked: string[] = [];
+    w.kfc.locate = each((_id, text) => {
+      asked.push(text);
+      return Promise.resolve("ok");
+    });
+    const q = w.make();
+    const item = await q.scan(codeN(1), add);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "error", slot: "B100" });
+    expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+    expect(q.queue()[0]).toMatchObject({ status: "error", slot: "Box 7" });
+    expect(asked).toEqual([]);
+    // Clearing works too.
+    expect(await q.setLocation(item.id, "")).toEqual({ ok: true, slot: null });
+    expect(await q.setLocation(item.id, "Box 8")).toEqual({ ok: true, slot: "Box 8" });
+    fail = false;
+    await q.retry(item.id);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", slot: "Box 8", stage: "done" });
+    expect(asked).toEqual(["Box 8"]);
+  });
+
+  it("keeps the text of an error item that has no slot yet (the Archivist is off)", async () => {
+    let fail = true;
+    const w = world((c) =>
+      fail ? { kind: "error", status: 500, retryAfterMs: null } : created(c),
+    );
+    w.settings.enabled = false;
+    const asked: string[] = [];
+    w.kfc.locate = each((_id, text) => {
+      asked.push(text);
+      return Promise.resolve("ok");
+    });
+    const q = w.make();
+    const item = await q.scan(codeN(1));
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "error", slot: null });
+    expect(await q.setLocation(item.id, "Shelf 2")).toEqual({ ok: true, slot: "Shelf 2" });
+    fail = false;
+    await q.retry(item.id);
+    await q.idle();
+    expect(q.queue()[0]).toMatchObject({ status: "owned", slot: "Shelf 2" });
+    expect(asked).toEqual(["Shelf 2"]);
+  });
+});

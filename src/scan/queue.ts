@@ -1995,7 +1995,7 @@ export class ScanQueue {
     e.item.stage = mine ? "done" : null;
     // A deck that is new to kf.c is done when Decks has loaded it and has its Location text.
     const label = this.copies.get(e.copyId)?.slot ?? null;
-    if ((fresh && mine && label !== null && e.opts.fileAway) || pending) {
+    if ((fresh && mine && label !== null) || pending) {
       this.startWait(e);
       e.item.status = status === "claimed" ? "claimed" : "waiting";
     }
