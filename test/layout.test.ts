@@ -1174,3 +1174,25 @@ describe("line separators in a prefix (review)", () => {
     expect(l.boxes?.[0]?.id).toBe(`${family} A`);
   });
 });
+
+describe("collisions fold case (review)", () => {
+  const grp = (prefix: string, n: number, capacity: number) => ({
+    prefix,
+    primary: { kind: "numbers", from: n, to: n },
+    capacity,
+  });
+  it("refuses boxes whose slots meet in another case, in both orders", () => {
+    for (const groups of [
+      [grp("x", 1, 1000), grp("X", 10, 100)],
+      [grp("X", 10, 100), grp("x", 1, 1000)],
+    ]) {
+      const e = parseLayout(JSON.stringify({ v: 2, groups })).errors;
+      expect(e?.[0]?.message).toContain("would have the same slot names");
+    }
+  });
+  it("still accepts case variants whose slots do not meet", () => {
+    expect(
+      parseLayout(JSON.stringify({ v: 2, groups: [grp("x", 1, 100), grp("X", 2, 100)] })).errors,
+    ).toBeUndefined();
+  });
+});

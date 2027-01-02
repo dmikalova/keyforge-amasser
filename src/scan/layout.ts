@@ -473,7 +473,20 @@ const workBudget = 2_000_000;
  * longer one. The few pairs that pass walk the positions of one box, and
  * the walk counts against `work`. It returns null when the work is spent.
  */
-const collides = (a: Box, b: Box, work: { left: number }): boolean | null => {
+const foldedBoxes = new WeakMap<Box, Box>();
+const foldBox = (b: Box): Box => {
+  let f = foldedBoxes.get(b);
+  if (f === undefined) {
+    f = { ...b, head: fold(b.head), tail: fold(b.tail) };
+    foldedBoxes.set(b, f);
+  }
+  return f;
+};
+
+const collides = (a0: Box, b0: Box, work: { left: number }): boolean | null => {
+  // The matching folds case, so "x1050" and "X1050" are the same slot.
+  const a = foldBox(a0);
+  const b = foldBox(b0);
   if (width(a) + a.head.length + a.tail.length !== width(b) + b.head.length + b.tail.length) {
     return false;
   }
