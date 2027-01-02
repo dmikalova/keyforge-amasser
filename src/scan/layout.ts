@@ -117,13 +117,39 @@ export const maxCapacity = 10_000;
 export const maxGroups = 200;
 export const maxEntries = 1000;
 
-/** The longest prefix and suffix. */
+/** The longest suffix, in characters (the suffix is kept for old layouts; new ones have none). */
 export const maxAffix = 8;
+
+/** The longest prefix, in code points: any Unicode text, stored as typed. */
+export const maxPrefix = 16;
 
 /** The longest separator between the primary and the secondary index. */
 export const maxSep = 3;
 
 const affixRe = /^[A-Z0-9._-]*$/;
+
+/**
+ * Control characters, bidi controls and zero-width characters, except U+200D (joiner) and U+FE0F
+ * (emoji variation selector), which emoji need.
+ */
+/* eslint-disable no-control-regex */
+const invisibleRe =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu;
+/* eslint-enable no-control-regex */
+
+/** CleanPrefix strips the characters that a prefix cannot have. It does not trim or change case. */
+export const cleanPrefix = (s: string): string => s.replace(invisibleRe, "");
+
+/**
+ * Fold is the simple case folding of the matching: each code point to its lower case, unless that
+ * makes more than one code point. It does not depend on the locale, and it never changes stored
+ * text.
+ */
+export const fold = (s: string): string =>
+  Array.from(s, (c) => {
+    const l = c.toLowerCase();
+    return Array.from(l).length === 1 ? l : c;
+  }).join("");
 
 // At most 6 digits: a larger number is a typo, and 2^53 would not end a loop.
 const idRe = /^([A-Z]{1,8})(\d{1,6})$/;
@@ -189,7 +215,7 @@ const posOf = (b: Box, slot: string): number | null => {
  * and dots. It only finds the boxes that can match (the head); the match itself is the regex of
  * the box, which lets a separator stand only between the parts of a slot.
  */
-const squash = (s: string): string => s.toUpperCase().replace(/[\s\-_.]/gu, "");
+const squash = (s: string): string => fold(s).replace(/[\s\-_.]/gu, "");
 
 /** The longest text that splitSlot reads loosely (a location is up to 32 characters). */
 const maxLoose = 64;
@@ -199,14 +225,13 @@ const gap = "[\\s._-]*";
 
 /** LitRe matches a part of a slot: its punctuation is a gap, its letters and digits stay together. */
 const litRe = (lit: string): string =>
-  lit
-    .toUpperCase()
-    .split(/[._-]+/u)
+  fold(lit)
+    .split(/[\s._-]+/u)
     .filter((t) => t !== "")
     .map((t) => t.replace(/[.*+?^${}()|[\]\\-]/gu, "\\$&"))
     .join(gap);
 
-/** LooseRe is the regex of a slot of a box on the upper-case text: group 1 is the position. */
+/** LooseRe is the regex of a slot of a box on the folded text: group 1 is the position. */
 const looseRe = (parts: string[], w: number, suffix: string): RegExp => {
   const lead = parts.filter((p) => p !== "");
   const tail = litRe(suffix);
@@ -256,6 +281,46 @@ const headOf = (b: {
 }): string =>
   `${b.prefix}${b.primary}${b.secondary === null ? "" : `${b.sep}${pad(b.secondary, b.secondaryPad)}`}`;
 
+/** IsEmpty tells if the end of a range was left out: missing, null or an empty string. */
+const isEmpty = (v: unknown): boolean => v === undefined || v === null || v === "";
+
+/**
+ * Normalize cleans the prefix and fills in the end of a range that was left empty: letters go to
+ * "Z" (as many as the start has), numbers to the next multiple of 10 above the start (4 gives 10,
+ * 32 gives 40, 156 gives 160). The secondary index does the same. A value that was given stays.
+ */
+const normalize = (g: Group): Group => {
+  const o = g as Partial<Group> | null;
+  if (o === null || typeof o !== "object") {
+    return g;
+  }
+  let out: Group = g;
+  if (typeof o.prefix === "string") {
+    const prefix = cleanPrefix(o.prefix);
+    out = prefix === o.prefix ? out : { ...out, prefix };
+  }
+  const p = o.primary as { kind?: unknown; from?: unknown; to?: unknown } | null | undefined;
+  if (p !== null && typeof p === "object" && isEmpty(p.to)) {
+    if (p.kind === "letters" && typeof p.from === "string" && /^[A-Z]{1,8}$/.test(p.from)) {
+      out = {
+        ...out,
+        primary: { ...out.primary, to: "Z".repeat(p.from.length) } as Group["primary"],
+      };
+    } else if (p.kind === "numbers" && typeof p.from === "number" && Number.isInteger(p.from)) {
+      out = { ...out, primary: { ...out.primary, to: nextTen(p.from) } as Group["primary"] };
+    }
+  }
+  const sec = o.secondary as { from?: unknown; to?: unknown } | null | undefined;
+  if (sec !== null && typeof sec === "object" && isEmpty(sec.to)) {
+    if (typeof sec.from === "number" && Number.isInteger(sec.from)) {
+      out = { ...out, secondary: { ...sec, to: nextTen(sec.from) } as SecondaryRange };
+    }
+  }
+  return out;
+};
+
+const nextTen = (n: number): number => (Math.floor(n / 10) + 1) * 10;
+
 /**
  * WithKind fills in the kind of the primary index when it is missing and
  * obvious: two strings are letters, two numbers are numbers. Anything else
@@ -270,9 +335,9 @@ const withKind = (g: Group): Group => {
     return g;
   }
   const kind =
-    typeof p.from === "string" && typeof p.to === "string"
+    typeof p.from === "string" && (typeof p.to === "string" || isEmpty(p.to))
       ? "letters"
-      : typeof p.from === "number" && typeof p.to === "number"
+      : typeof p.from === "number" && (typeof p.to === "number" || isEmpty(p.to))
         ? "numbers"
         : undefined;
   return kind === undefined ? g : { ...g, primary: { ...g.primary, kind } as Group["primary"] };
@@ -291,11 +356,17 @@ const checkGroup = (g: unknown): string | null => {
   if (o === null || typeof o !== "object") {
     return "the group is not an object";
   }
-  for (const k of ["prefix", "suffix"] as const) {
-    const v = o[k];
-    if (v !== undefined && (typeof v !== "string" || v.length > maxAffix || !affixRe.test(v))) {
-      return `the ${k} is up to ${maxAffix} of A-Z 0-9 . _ -`;
-    }
+  if (
+    o.prefix !== undefined &&
+    (typeof o.prefix !== "string" || Array.from(o.prefix).length > maxPrefix)
+  ) {
+    return `the prefix is up to ${maxPrefix} characters`;
+  }
+  if (
+    o.suffix !== undefined &&
+    (typeof o.suffix !== "string" || o.suffix.length > maxAffix || !affixRe.test(o.suffix))
+  ) {
+    return `the suffix is up to ${maxAffix} of A-Z 0-9 . _ -`;
   }
   if (o.sep !== undefined) {
     if (typeof o.sep !== "string" || o.sep.length > maxSep || !affixRe.test(o.sep)) {
@@ -426,12 +497,72 @@ const collides = (a: Box, b: Box, work: { left: number }): boolean | null => {
 };
 
 /**
+ * Overlap tells if two groups make the same boxes: the same prefix, separator, suffix and padding,
+ * and primary and secondary ranges that intersect. It returns the boxes where they meet, for
+ * example "A1-A5", or null. (Boxes with the same ID by other ways are found by the ID check.)
+ */
+const overlap = (a: Group, b: Group): string | null => {
+  const same =
+    (a.prefix ?? "") === (b.prefix ?? "") &&
+    (a.suffix ?? "") === (b.suffix ?? "") &&
+    (a.secondary === undefined) === (b.secondary === undefined) &&
+    (a.secondary === undefined || (a.sep ?? "") === (b.sep ?? "")) &&
+    a.primary.kind === b.primary.kind &&
+    (a.secondary?.leadingZeros ?? 0) === (b.secondary?.leadingZeros ?? 0);
+  if (!same) {
+    return null;
+  }
+  let lo: number;
+  let hi: number;
+  let name: (n: number) => string;
+  if (a.primary.kind === "letters" && b.primary.kind === "letters") {
+    if (a.primary.from.length !== b.primary.from.length) {
+      return null;
+    }
+    const len = a.primary.from.length;
+    lo = Math.max(letterNum(a.primary.from), letterNum(b.primary.from));
+    hi = Math.min(letterNum(a.primary.to), letterNum(b.primary.to));
+    name = (n) => letterStr(n, len);
+  } else if (a.primary.kind === "numbers" && b.primary.kind === "numbers") {
+    if ((a.primary.leadingZeros ?? 0) !== (b.primary.leadingZeros ?? 0)) {
+      return null;
+    }
+    const w = a.primary.leadingZeros ?? 0;
+    lo = Math.max(a.primary.from, b.primary.from);
+    hi = Math.min(a.primary.to, b.primary.to);
+    name = (n) => pad(n, w);
+  } else {
+    return null;
+  }
+  if (hi < lo) {
+    return null;
+  }
+  const prefix = a.prefix ?? "";
+  const suffix = a.suffix ?? "";
+  if (a.secondary === undefined || b.secondary === undefined) {
+    const first = `${prefix}${name(lo)}${suffix}`;
+    const last = `${prefix}${name(hi)}${suffix}`;
+    return first === last ? first : `${first}-${last}`;
+  }
+  const slo = Math.max(a.secondary.from, b.secondary.from);
+  const shi = Math.min(a.secondary.to, b.secondary.to);
+  if (shi < slo) {
+    return null;
+  }
+  const w = a.secondary.leadingZeros ?? 0;
+  const sep = a.sep ?? "";
+  const first = `${prefix}${name(lo)}${sep}${pad(slo, w)}${suffix}`;
+  const last = `${prefix}${name(hi)}${sep}${pad(shi, w)}${suffix}`;
+  return first === last ? first : `${first}-${last}`;
+};
+
+/**
  * Compile checks a layout and makes its boxes. An error names the group
  * (the line is the group number, from 1).
  */
 export const compile = (input: LayoutSpec): Layout => {
   const spec: LayoutSpec = Array.isArray(input.groups)
-    ? { ...input, groups: input.groups.map(withKind) }
+    ? { ...input, groups: input.groups.map((g) => normalize(withKind(g))) }
     : input;
   const errors: LineError[] = [];
   const err = (line: number, message: string) => {
@@ -447,6 +578,7 @@ export const compile = (input: LayoutSpec): Layout => {
   }
   const boxes: Box[] = [];
   const byId = new Map<string, Box>();
+  const seen: [Group, number][] = [];
   spec.groups.forEach((g, gi) => {
     const line = gi + 1;
     const bad = checkGroup(g);
@@ -459,6 +591,14 @@ export const compile = (input: LayoutSpec): Layout => {
       err(line, `the layout has more than ${maxBoxes} boxes`);
       return;
     }
+    for (const [other, oi] of seen) {
+      const at = overlap(other, g);
+      if (at !== null) {
+        err(line, `Group ${oi + 1} and group ${line} overlap at ${at}`);
+        return;
+      }
+    }
+    seen.push([g, gi]);
     const made = expand(g, gi);
     const dup = made.find((b) => byId.has(b.id));
     if (dup !== undefined) {
@@ -674,7 +814,9 @@ export const parseLayout = (text: string): Layout => {
   // The line of a JSON layout is the number of its group.
   return {
     errors: l.errors.map((e) =>
-      e.line > 0 ? { ...e, message: `group ${e.line}: ${e.message}` } : e,
+      e.line > 0 && !e.message.startsWith("Group ")
+        ? { ...e, message: `group ${e.line}: ${e.message}` }
+        : e,
     ),
   };
 };
@@ -876,7 +1018,7 @@ class Order {
     return i === null ? null : { i, pos: Number(m[2]) };
   }
 
-  /** LocateLoose is locate for a new box, on the upper-case text of a person (gaps at the joints). */
+  /** LocateLoose is locate for a new box, on the folded text of a person (gaps at the joints). */
   locateLoose(text: string): { i: number; pos: number } | null {
     if (this.top === null) {
       return null;
@@ -926,8 +1068,8 @@ class Order {
  */
 export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pick => {
   if (typeof mode === "object") {
-    const id = mode.reserved.toUpperCase();
-    const box = layout.find((b) => b.id === id);
+    const id = mode.reserved;
+    const box = layout.find((b) => b.id === id) ?? layout.find((b) => fold(b.id) === fold(id));
     if (box === undefined) {
       return { error: `box ${id} is not in the layout` };
     }
@@ -1080,7 +1222,7 @@ const resolve = (layout: readonly Box[], slot: string): { box: Box; pos: number 
   if (slot.length > maxLoose) {
     return null;
   }
-  const up = slot.trim().toUpperCase();
+  const up = fold(slot.trim());
   const found = new Map<string, { box: Box; pos: number }>();
   for (const i of candidates(m.loose, squash(slot))) {
     const b = layout[i] as Box;
@@ -1116,4 +1258,54 @@ export const splitSlot = (
 export const canonicalSlot = (layout: readonly Box[], text: string): string | null => {
   const r = resolve(layout, text.trim());
   return r === null ? null : slotOf(r.box, r.pos);
+};
+
+/** What a person sees of a layout: how many boxes and slots it has, and its groups in short. */
+export interface BoxSummary {
+  /** The number of boxes. */
+  boxes: number;
+  /** The number of slots (the capacity of the boxes, without the blocked positions). */
+  slots: number;
+  groups: {
+    /** The IDs of the first two boxes of the group. */
+    first: string[];
+    /** The IDs of the last two boxes of the group, without those in `first`. */
+    last: string[];
+    /** The decks in a box of the group (the capacity of the group). */
+    perBox: number;
+  }[];
+}
+
+/**
+ * BoxSummary describes a layout for the settings page: the number of boxes and slots, and for each
+ * group its first two boxes, its last two boxes and its capacity. It is pure, and it returns null
+ * for a layout with errors.
+ */
+export const boxSummary = (layout: Layout): BoxSummary | null => {
+  if (layout.errors !== undefined) {
+    return null;
+  }
+  const groups: BoxSummary["groups"] = layout.spec.groups.map((g) => ({
+    first: [],
+    last: [],
+    perBox: g.capacity,
+  }));
+  let slots = 0;
+  layout.boxes.forEach((b) => {
+    // The blocked ranges may touch: count each position once.
+    let blocked = 0;
+    let end = -1;
+    for (const [from, to] of [...b.blocked].sort((x, y) => x[0] - y[0])) {
+      const start = Math.max(from, end + 1);
+      blocked += Math.max(0, to - start + 1);
+      end = Math.max(end, to);
+    }
+    slots += b.capacity - blocked;
+  });
+  for (const [i, g] of groups.entries()) {
+    const ids = layout.boxes.filter((b) => b.group === i).map((b) => b.id);
+    g.first = ids.slice(0, 2);
+    g.last = ids.slice(2).slice(-2);
+  }
+  return { boxes: layout.boxes.length, slots, groups };
 };

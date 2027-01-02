@@ -7,6 +7,7 @@ import {
   nextSlot,
   parseLayout,
   type Pick,
+  boxSummary,
   canonicalSlot,
   slotOf,
   slots,
@@ -298,6 +299,21 @@ describe("validation", () => {
       ],
     });
     expect(e.map((x) => x.line)).toEqual([2]);
+    expect(e[0]?.message).toBe("Group 1 and group 2 overlap at A2");
+  });
+
+  it("still rejects the same box ID from groups that do not look alike", () => {
+    const e = errorsOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 2 },
+          capacity: 10,
+        },
+        { prefix: "A", primary: { kind: "numbers", from: 1, to: 2 }, capacity: 10 },
+      ],
+    });
     expect(e[0]?.message).toContain("already in the layout");
   });
 
@@ -310,7 +326,7 @@ describe("validation", () => {
     expect(errorsOf(one({ capacity: 10_001 }))).toHaveLength(1);
     expect(errorsOf(one({ capacity: 0 }))).toHaveLength(1);
     expect(errorsOf(one({ capacity: 1.5 }))).toHaveLength(1);
-    expect(errorsOf(one({ prefix: "TOOLONGPREFIX" }))).toHaveLength(1);
+    expect(errorsOf(one({ prefix: "12345678901234567" }))).toHaveLength(1);
     expect(errorsOf(one({ suffix: "a b" }))).toHaveLength(1);
     expect(errorsOf(one({ secondary: { from: 1, to: 1001 } }))).toHaveLength(1);
     expect(errorsOf(one({ secondary: { from: 5, to: 1 } }))).toHaveLength(1);
@@ -723,7 +739,7 @@ describe("a primary index without a kind", () => {
   });
 
   it("refuses a range that does not say what it is", () => {
-    for (const p of [{ from: "A", to: 3 }, { from: 1 }, {}, { kind: "roman", from: 1, to: 2 }]) {
+    for (const p of [{ from: "A", to: 3 }, {}, { kind: "roman", from: 1, to: 2 }]) {
       expect(one(p).errors).toHaveLength(1);
     }
     expect(one({ kind: "letters", from: 1, to: 2 }).errors).toHaveLength(1);
@@ -961,5 +977,155 @@ describe("a typed slot with leading zeros and a prefix", () => {
     expect(splitSlot(b, "K 6 6 05")).toEqual({ box: "K06-06", pos: 5 });
     expect(splitSlot(b, "K06-0705")).toEqual({ box: "K06-07", pos: 5 });
     expect(splitSlot(b, "K 6 7 0 5")).toBeNull();
+  });
+});
+
+describe("layout rules of scan round 3 (H)", () => {
+  const made = (g: Record<string, unknown>) =>
+    parseLayout(JSON.stringify({ v: 2, groups: [{ capacity: 10, ...g }] }));
+  const num = (from: number, extra: Record<string, unknown> = {}) =>
+    made({ primary: { kind: "numbers", from, to: null }, ...extra });
+
+  it("takes any Unicode prefix up to 16 characters, as typed", () => {
+    const l = made({ prefix: "Box 🎲", primary: { kind: "letters", from: "A", to: "B" } });
+    expect(l.boxes?.map((b) => b.id)).toEqual(["Box 🎲A", "Box 🎲B"]);
+    expect(l.spec?.groups[0]?.prefix).toBe("Box 🎲");
+    const long = "🎲".repeat(16);
+    expect(made({ prefix: long, primary: { kind: "letters", from: "A", to: "A" } }).errors).toBe(
+      undefined,
+    );
+    expect(
+      made({ prefix: `${long}🎲`, primary: { kind: "letters", from: "A", to: "A" } }).errors,
+    ).toHaveLength(1);
+  });
+
+  it("keeps the joiner and the variation selector, and strips the invisible ones", () => {
+    const family = "👨\u200D👩\u200D👧";
+    const heart = "❤\uFE0F";
+    const dirty = `\u0007\u202E\u200B${family}${heart}\u2066 x\uFEFF`;
+    const l = made({ prefix: dirty, primary: { kind: "letters", from: "A", to: "A" } });
+    expect(l.spec?.groups[0]?.prefix).toBe(`${family}${heart} x`);
+  });
+
+  it("does not uppercase or trim the prefix", () => {
+    const l = made({ prefix: " shelf ", primary: { kind: "letters", from: "A", to: "A" } });
+    expect(l.spec?.groups[0]?.prefix).toBe(" shelf ");
+    expect(l.boxes?.[0]?.id).toBe(" shelf A");
+    expect(slotOf(l.boxes?.[0] as Box, 3)).toBe(" shelf A03");
+  });
+
+  it("matches what a person types without regard to case, for any script", () => {
+    const l = made({
+      prefix: "Ärger ",
+      primary: { kind: "letters", from: "A", to: "B" },
+      secondary: { from: 1, to: 2 },
+      capacity: 100,
+    });
+    const boxes = l.boxes as Box[];
+    expect(splitSlot(boxes, "ärger b2 05")).toEqual({ box: "Ärger B2", pos: 5 });
+    expect(splitSlot(boxes, "ÄRGER B2 05")).toEqual({ box: "Ärger B2", pos: 5 });
+    expect(canonicalSlot(boxes, "ärger-a1-07")).toBe("Ärger A107");
+    const greek = made({ prefix: "Κουτί ", primary: { kind: "numbers", from: 1, to: 3 } });
+    expect(splitSlot(greek.boxes as Box[], "κουτί 2 05")).toEqual({ box: "Κουτί 2", pos: 5 });
+  });
+
+  it("fills an empty end of the range", () => {
+    expect(num(4).boxes?.map((b) => b.id)).toEqual(["4", "5", "6", "7", "8", "9", "10"]);
+    expect(num(32).boxes).toHaveLength(9);
+    expect(num(156).boxes?.at(-1)?.id).toBe("160");
+    expect(num(10).boxes?.at(-1)?.id).toBe("20");
+    expect(
+      made({ primary: { kind: "letters", from: "X", to: "" } }).boxes?.map((b) => b.id),
+    ).toEqual(["X", "Y", "Z"]);
+    const two = made({ primary: { from: "AX", to: "" } }).boxes;
+    expect([two?.[0]?.id, two?.at(-1)?.id]).toEqual(["AX", "ZZ"]);
+    const sec = made({
+      primary: { kind: "letters", from: "A", to: "A" },
+      secondary: { from: 7, to: null },
+    });
+    expect(sec.boxes?.map((b) => b.id)).toEqual(["A7", "A8", "A9", "A10"]);
+  });
+
+  it("does not change an explicit end", () => {
+    expect(made({ primary: { kind: "numbers", from: 4, to: 5 } }).boxes).toHaveLength(2);
+    expect(made({ primary: { kind: "letters", from: "A", to: "C" } }).boxes).toHaveLength(3);
+    expect(
+      made({
+        primary: { kind: "letters", from: "A", to: "A" },
+        secondary: { from: 1, to: 3 },
+      }).boxes,
+    ).toHaveLength(3);
+  });
+
+  it("keeps the suffix of an old layout working", () => {
+    const l = made({
+      primary: { kind: "letters", from: "A", to: "A" },
+      secondary: { from: 1, to: 1 },
+      suffix: "-X",
+    });
+    expect(l.boxes?.[0]?.id).toBe("A1-X");
+    expect(splitSlot(l.boxes as Box[], "a1 03 x")).toEqual({ box: "A1-X", pos: 3 });
+  });
+
+  it("names the groups that overlap", () => {
+    const g = (from: number, to: number) => ({
+      primary: { kind: "letters", from: "A", to: "A" },
+      secondary: { from, to },
+      capacity: 10,
+    });
+    const e = parseLayout(JSON.stringify({ v: 2, groups: [g(1, 5), g(3, 9)] })).errors;
+    expect(e).toEqual([{ line: 2, message: "Group 1 and group 2 overlap at A3-A5" }]);
+    const three = parseLayout(JSON.stringify({ v: 2, groups: [g(1, 2), g(5, 6), g(6, 8)] })).errors;
+    expect(three?.[0]?.message).toBe("Group 2 and group 3 overlap at A6");
+    const p = (from: string, to: string) => ({
+      primary: { kind: "letters", from, to },
+      capacity: 10,
+    });
+    expect(
+      parseLayout(JSON.stringify({ v: 2, groups: [p("A", "E"), p("D", "F")] })).errors?.[0]
+        ?.message,
+    ).toBe("Group 1 and group 2 overlap at D-E");
+  });
+
+  it("does not call groups that only look alike overlapping", () => {
+    const g = (prefix: string, from: number, to: number) => ({
+      prefix,
+      primary: { kind: "letters", from: "A", to: "A" },
+      secondary: { from, to },
+      capacity: 10,
+    });
+    expect(
+      parseLayout(JSON.stringify({ v: 2, groups: [g("", 1, 5), g("", 6, 9), g("x", 1, 9)] }))
+        .errors,
+    ).toBeUndefined();
+  });
+
+  it("summarises a layout", () => {
+    const l = parseLayout(
+      JSON.stringify({
+        v: 2,
+        groups: [
+          {
+            primary: { kind: "letters", from: "A", to: "A" },
+            secondary: { from: 1, to: 5 },
+            capacity: 100,
+          },
+          { primary: { kind: "letters", from: "S", to: "S" }, capacity: 40 },
+        ],
+        blocked: [
+          { box: "A1", from: 0, to: 9 },
+          { box: "A1", from: 5, to: 14 },
+        ],
+      }),
+    );
+    expect(boxSummary(l)).toEqual({
+      boxes: 6,
+      slots: 5 * 100 - 15 + 40,
+      groups: [
+        { first: ["A1", "A2"], last: ["A4", "A5"], perBox: 100 },
+        { first: ["S"], last: [], perBox: 40 },
+      ],
+    });
+    expect(boxSummary(parseLayout("{"))).toBeNull();
   });
 });
