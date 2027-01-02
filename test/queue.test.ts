@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { AuthError } from "../src/http.ts";
+import { AuthError, HttpError } from "../src/http.ts";
 import { codeHash } from "../src/scan/code.ts";
 import { parseLayout, type Taken } from "../src/scan/layout.ts";
 import {
@@ -2860,13 +2860,95 @@ describe("claimed decks, names, repeat scans and edits of the location (feedback
       expect([...w.saved.values()].find((c) => c.status === "claimed")?.slot).toBe("B100");
     });
 
-    it("takes the deck from kf.c by the hash when it knows it", async () => {
+    it("takes the deck of a claimed code from MV, not from a stale hash on kf.c", async () => {
       const w = world(() => ({ kind: "claimed" }));
-      w.known.set(await codeHash(codeN(1)), "uuid-from-kfc");
+      w.known.set(await codeHash(codeN(1)), "uuid-stale");
       const q = w.make();
       await q.scan(codeN(1), add);
       await q.idle();
-      expect(q.queue()[0]).toMatchObject({ status: "claimed", deckId: "uuid-from-kfc" });
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", deckId: uuidOf(codeN(1)) });
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+    });
+
+    it("does not mark a deck when MV does not answer, and files it with what is known", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      w.known.set(await codeHash(codeN(1)), "uuid-stale");
+      w.mv.deckForCode = () => Promise.reject(new Error("net"));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      expect(w.mined).toEqual([]);
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", slot: "B100", deckId: "uuid-stale" });
+    });
+
+    it("files a claimed deck when kf.c fails on mine, and the waiting loop marks it later", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      let fails = 2;
+      w.kfc.mine = (ids) => {
+        if (fails-- > 0) {
+          return Promise.reject(new HttpError(503, "https://decks.keyforge.cards/x", null));
+        }
+        w.mined.push(...ids);
+        return Promise.resolve();
+      };
+      w.kfc.locate = each(() => Promise.resolve("ok"));
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      await q.idle();
+      // MV was asked once to register; the queue was not paused; the deck was filed.
+      expect(w.mvCalls.filter((c) => c.kind === "register")).toHaveLength(1);
+      expect(q.status().banner).toBe("");
+      expect(q.queue()[0]).toMatchObject({
+        status: "claimed",
+        stage: "done",
+        slot: "B100",
+        message: "Claimed by another user",
+      });
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+      expect(JSON.stringify(w.kv.data["scan.queue"])).not.toContain(codeN(1));
+      expect([...w.saved.values()][0]).toMatchObject({ status: "claimed", slot: "B100" });
+    });
+
+    it("waits for the Retry-After of kf.c when mine is limited", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      let limited = true;
+      w.kfc.mine = (ids) => {
+        if (limited) {
+          limited = false;
+          const e = new HttpError(429, "https://decks.keyforge.cards/x", null);
+          e.retryAfterMs = 90_000;
+          return Promise.reject(e);
+        }
+        w.mined.push(...ids);
+        return Promise.resolve();
+      };
+      const q = w.make();
+      await q.scan(codeN(1), add);
+      const t0 = w.clock();
+      await q.idle();
+      expect(w.mined).toEqual([uuidOf(codeN(1))]);
+      expect(w.clock() - t0).toBeGreaterThanOrEqual(90_000);
+      expect(q.queue()[0]).toMatchObject({ status: "claimed", stage: "done" });
+    });
+
+    it("stops on a lost sign-in of kf.c, and an edit of the item then stays a local one", async () => {
+      const w = world(() => ({ kind: "claimed" }));
+      w.kfc.mine = () => Promise.reject(new AuthError(401, "https://decks.keyforge.cards/x", null));
+      const asked: string[] = [];
+      w.kfc.locate = each((_id, text) => {
+        asked.push(text);
+        return Promise.resolve("ok");
+      });
+      const q = w.make();
+      const item = await q.scan(codeN(1), add);
+      await q.idle();
+      expect(q.queue()[0]?.status).toBe("queued");
+      expect(q.status().banner).toBe("Sign in to keyforge.cards again");
+      expect(await q.setLocation(item.id, "Box 7")).toEqual({ ok: true, slot: "Box 7" });
+      // Not in the collection, and the code is still there: no locate, no waiting.
+      expect(asked).toEqual([]);
+      expect(q.queue()[0]?.status).toBe("queued");
+      expect(JSON.stringify(w.kv.data["scan.queue"])).toContain(codeN(1));
     });
   });
 
