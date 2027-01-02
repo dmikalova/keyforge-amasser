@@ -188,17 +188,21 @@ export class Mv {
   }
 
   /**
-   * SetNote writes the note of a deck: a new one (POST) or the text of the note it has (PUT).
+   * SetNote writes the note of a deck under the user: a new one (POST .../notes/, 201) or the
+   * text of the note it has (PUT .../notes/<id>/, 200). The read stays the single-deck call.
    * It never deletes a note. A 401 or 403 throws AuthError; a 429 throws HttpError.
    */
   async setNote(
     token: string,
+    userId: string,
     deckId: string,
     text: string,
     noteId: string | null,
     signal?: AbortSignal,
   ): Promise<void> {
-    const base = `${mvBase}/api/decks/v2/${encodeURIComponent(deckId)}/notes/`;
+    const base =
+      `${mvBase}/api/users/v2/${encodeURIComponent(userId)}` +
+      `/decks/${encodeURIComponent(deckId)}/notes/`;
     await call(this.f, noteId === null ? base : `${base}${encodeURIComponent(noteId)}/`, {
       method: noteId === null ? "POST" : "PUT",
       credentials: "include",

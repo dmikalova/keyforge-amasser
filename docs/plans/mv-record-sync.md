@@ -68,9 +68,10 @@ off (or a `403 notes_off`, which is not a sign-out of kf.c) ends the step with n
 - **Send:** `PUT /api/amasser/notes/mv`, `{deckId, note}` for each deck read, an empty text for a
   deck without a note, the newest note if MV has several. A note over 5000 characters is never
   sent (`invalid`). Batches of 200. `unknown` is marked mine and asked once more.
-- **Write back:** `push` writes the text of kf.c: `POST /api/decks/v2/<uuid>/notes/` `{text}` if
-  MV has no note, `PUT .../notes/<id>/` if it has one. Never a DELETE. The same pace, 429 rule
-  and cap (50 writes) as the scores. (The exact note URL of MV is not confirmed by a capture.)
+- **Write back:** `push` writes the text of kf.c: `POST /api/users/v2/<user id>/decks/<uuid>/notes/` `{text}`
+  (201) if MV has no note, `PUT .../notes/<id>/` (200) if it has one. Never a DELETE. The same pace, 429 rule
+  and cap (50 writes) as the scores. The URLs are user-scoped (confirmed by a HAR); the read stays
+  the single-deck call.
 - **Privacy:** the note text lives in the call only. No hash, no text in the log or the status;
   counts only (`record.notes`).
 - **Order:** the record step, then this step, then the DoK notes step, so an MV note reaches DoK

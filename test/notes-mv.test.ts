@@ -74,7 +74,7 @@ const status = async (r: ReturnType<typeof rig>) =>
 const reads = (r: ReturnType<typeof rig>) =>
   r.net.calls.filter((c) => c.method === "GET" && /\/api\/decks\/v2\/[^/]+\/\?links=/.test(c.url));
 const noteWrites = (r: ReturnType<typeof rig>) =>
-  r.net.calls.filter((c) => /\/api\/decks\/v2\/[^/]+\/notes\//.test(c.url));
+  r.net.calls.filter((c) => /\/api\/users\/v2\/[^/]+\/decks\/[^/]+\/notes\//.test(c.url));
 const answer =
   (result: string, extra: Record<string, unknown> = {}) =>
   (c: { body: unknown }) => ({
@@ -155,13 +155,18 @@ describe("MV notes", () => {
       notes: { b: [{ id: "nb", text: "mine" }] },
     });
     r.net.on("PUT", putUrl, answer("push", { note: "from kf" }));
-    r.net.on("POST", /\/notes\/$/, () => ({ json: {} }));
+    r.net.on("POST", /\/notes\/$/, () => ({
+      status: 201,
+      json: { data: { id: "new", text: "from kf", created_timestamp: "2027-01-02T00:00:00Z" } },
+    }));
     r.net.on("PUT", /\/notes\/nb\/$/, () => ({ json: {} }));
     await run(r);
     const w = noteWrites(r);
-    expect(
-      w.map((c) => `${c.method} ${c.url.replace("https://www.keyforgegame.com", "")}`),
-    ).toEqual(["POST /api/decks/v2/a/notes/", "PUT /api/decks/v2/b/notes/nb/"]);
+    expect(w.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST https://www.keyforgegame.com/api/users/v2/u1/decks/a/notes/",
+      "PUT https://www.keyforgegame.com/api/users/v2/u1/decks/b/notes/nb/",
+    ]);
+    expect(reads(r).every((c) => c.url.includes("/api/decks/v2/"))).toBe(true);
     expect(w.every((c) => (c.body as { text: string }).text === "from kf")).toBe(true);
     expect(w.every((c) => c.auth === "Token good" && c.xauth === "Token good")).toBe(true);
     expect(r.net.calls.some((c) => c.method === "DELETE")).toBe(false);

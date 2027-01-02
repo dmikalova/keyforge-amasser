@@ -424,7 +424,7 @@ export const sendNotes = async (
     if (h !== undefined) {
       jobs.push({
         account: h.src.account,
-        run: () => env.mv.setNote(h.src.account.token, p.deckId, p.text, h.id),
+        run: () => env.mv.setNote(h.src.account.token, h.src.account.id, p.deckId, p.text, h.id),
       });
     }
   }
