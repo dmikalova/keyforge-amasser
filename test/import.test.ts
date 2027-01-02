@@ -70,6 +70,9 @@ const world = () => {
     /** The decks that mine makes known (the ones that Decks can load). */
     loads: new Set<string>(),
     mined: [] as string[],
+    mineCalls: 0,
+    mineAt: [] as number[],
+    mine429: 0,
     copiesReads: 0,
     copiesFail: false,
     copyAt: [] as number[],
@@ -99,6 +102,14 @@ const world = () => {
         return id === undefined ? null : { id, name: null };
       },
       mine: (ids) => {
+        w.mineCalls++;
+        w.mineAt.push(t);
+        if (w.mine429 > 0) {
+          w.mine429--;
+          const e = new HttpError(429, "https://decks.keyforge.cards/x", null);
+          e.retryAfterMs = w.retryAfter;
+          return Promise.reject(e);
+        }
         w.mined.push(...ids);
         // Decks loads a marked deck after a while: the server then knows it.
         for (const id of ids) {
@@ -1184,8 +1195,9 @@ describe("the Archivist import", () => {
     it("marks a deck that kf.c does not know as mine, and writes its text when it is loaded", async () => {
       const { make, w } = world();
       w.loads.add(uid(1));
+      w.codes.set(codeA, uid(1));
       const q = make();
-      await q.start(csv(line({ mv: uid(1), code: codeA, label: "C1", pos: "2" })), "space");
+      await q.start(csv(line({ code: codeA, label: "C1", pos: "2" })), "space");
       await q.idle();
       expect(w.mined).toEqual([uid(1)]);
       expect(w.writes).toHaveLength(2);
@@ -1216,6 +1228,67 @@ describe("the Archivist import", () => {
       await new Promise((r) => setTimeout(r, 10));
       await q.cancel();
       expect(q.status()).toMatchObject({ state: "cancelled", pending: 0 });
+    });
+
+    it("marks a deck of a code from the lookup of the code, and not a row whose ID and code both came from the file", async () => {
+      const { make, w } = world();
+      w.codes.set(codeA, uid(1));
+      w.loads.add(uid(1));
+      w.loads.add(uid(2));
+      const q = make();
+      await q.start(
+        csv(
+          // An ID and a code that may contradict each other: not marked, listed as skipped.
+          line({ mv: uid(2), code: codeB, label: "D1", pos: "1" }),
+          // A code only: the deck of the lookup is marked.
+          line({ code: codeA, label: "C1", pos: "2" }),
+        ),
+        "space",
+      );
+      await q.idle();
+      expect(w.mined).toEqual([uid(1)]);
+      expect(q.status()).toMatchObject({ state: "done", applied: 1, skipped: 1 });
+      expect(q.status().skippedList[0]?.reason).toContain("Not in your collection");
+      // A row with an ID and no code is marked as before.
+      const b = world();
+      b.w.loads.add(uid(3));
+      const qb = b.make();
+      await qb.start(csv(line({ mv: uid(3) })), "space");
+      await qb.idle();
+      expect(b.w.mined).toEqual([uid(3)]);
+      expect(qb.status()).toMatchObject({ state: "done", applied: 1 });
+    });
+
+    it("counts each mine request against the cap of requests", async () => {
+      const { make, w } = world();
+      w.maxRequests = 3;
+      const q = make();
+      await q.start(csv(line({ mv: uid(1) })), "space");
+      await q.idle();
+      // write, mine, write, mine: the fourth request is over the cap.
+      expect(q.status()).toMatchObject({ state: "error" });
+      expect(q.status().message).toContain("Too many requests");
+      expect(w.writes.length + w.mineCalls).toBe(3);
+    });
+
+    it("waits for the Retry-After of a 429 on mine, and gives up after three", async () => {
+      const { make, w } = world();
+      w.mine429 = 1;
+      w.retryAfter = 120_000;
+      w.loads.add(uid(1));
+      const q = make();
+      await q.start(csv(line({ mv: uid(1) })), "space");
+      await q.idle();
+      expect(w.mineCalls).toBe(2);
+      expect((w.mineAt[1] ?? 0) - (w.mineAt[0] ?? 0)).toBeGreaterThanOrEqual(120_000);
+      expect(q.status()).toMatchObject({ state: "done", applied: 1 });
+      const c = world();
+      c.w.mine429 = 100;
+      const qc = c.make();
+      await qc.start(csv(line({ mv: uid(2) })), "space");
+      await qc.idle();
+      expect(c.w.mineCalls).toBeLessThanOrEqual(3 * 3);
+      expect(qc.status().state).toBe("done");
     });
 
     it("a cancel while the copies wait leaves no code and no pending deck", async () => {

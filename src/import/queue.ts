@@ -85,6 +85,11 @@ interface Item {
   /** How often kf.c said "unknown" (the deck is not in the collection yet), and the time before which it is not sent again. */
   u?: number;
   r?: number;
+  /**
+   * The deck ID is safe to mark as mine: it came from the lookup of the row's code, or the row has
+   * no code. A row with both an ID and a code is not marked (the file may contradict itself).
+   */
+  v?: true;
 }
 
 export type ImportState = "running" | "done" | "cancelled" | "needs-newer" | "error";
@@ -327,6 +332,9 @@ export class ImportQueue {
       if (scan !== null && (scan.kind === "code" || scan.kind === "clone")) {
         item.h = await codeHash(scan.code);
       }
+      if (item.d !== undefined && item.h === undefined) {
+        item.v = true;
+      }
       job.items.push(item);
     }
     // The decks that have an ID go first: they need no MV call.
@@ -532,6 +540,7 @@ export class ImportQueue {
           this.drop(job, it, "Master Vault does not know this code");
         } else {
           it.d = ref.id.toLowerCase();
+          it.v = true;
         }
         // Not stored at each step: a restart finds the code again, and the next store has it gone.
         if (++this.unsaved >= saveEvery) {
@@ -824,7 +833,7 @@ export class ImportQueue {
           gone.add(x);
         }
       } else if (res === "unknown") {
-        if ((x.u ?? 0) < maxUnknown) {
+        if (x.v === true && (x.u ?? 0) < maxUnknown) {
           // Not in the collection of kf.c: mark it as mine, and ask again later.
           x.u = (x.u ?? 0) + 1;
           x.r = this.d.now() + unknownWaitMs * x.u;
@@ -851,18 +860,33 @@ export class ImportQueue {
   // a lost sign-in.
   private async markMine(job: Job, ids: string[]): Promise<boolean> {
     for (let at = 0; at < ids.length; at += 200) {
-      if (!(await this.gap(job))) {
-        return false;
-      }
-      this.lastPut = this.d.now();
-      try {
-        await this.d.mine(ids.slice(at, at + 200));
-      } catch (e) {
-        if (e instanceof AuthError) {
-          return this.stop(job, "error", "Sign in to keyforge.cards again");
+      for (let limited = 0; this.live(job);) {
+        if (!(await this.gap(job))) {
+          return false;
+        }
+        if (++this.requests > (this.d.maxRequests ?? maxRequests)) {
+          await this.stop(job, "error", "Too many requests for one import: start it again");
+          return false;
+        }
+        this.lastPut = this.d.now();
+        try {
+          await this.d.mine(ids.slice(at, at + 200));
+          break;
+        } catch (e) {
+          if (e instanceof AuthError) {
+            return this.stop(job, "error", "Sign in to keyforge.cards again");
+          }
+          if (e instanceof HttpError && e.status === 429 && ++limited < 3) {
+            await this.nap(
+              Math.min(Math.max(e.retryAfterMs ?? 0, 30_000 * 2 ** (limited - 1)), 600_000),
+            );
+            continue;
+          }
+          // Any other failure: the texts are asked again later anyway.
+          break;
         }
       }
     }
-    return true;
+    return this.live(job);
   }
 }
