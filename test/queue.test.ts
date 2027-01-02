@@ -2428,6 +2428,21 @@ describe("the taken slots come from the Location texts (T-294)", () => {
     expect(q.queue()[0]?.slot).toBe("A100");
   });
 
+  it("counts the texts that a person wrote: spaces, dashes, case", async () => {
+    const w = world((c) => created(c));
+    // Edited by hand or imported from Archivist: "A1 00" means box A1, position 00.
+    w.textsNow.v = ["a1 00", "A1-01", " a1_02 ", "A1.03"];
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A104");
+  });
+
+  it("ignores a hand-written text that is not a slot (no arithmetic on digits)", async () => {
+    const w = world((c) => created(c));
+    w.textsNow.v = ["A1 5", "A1 60"];
+    const q = await scanOne(w);
+    expect(q.queue()[0]?.slot).toBe("A100");
+  });
+
   it("counts the text of a clone: it occupies a slot", async () => {
     const w = world((c) => created(c));
     // The Kfc client puts the main texts and the clone texts in one list.

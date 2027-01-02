@@ -13,7 +13,15 @@ import { locKey } from "../sites/kfc.ts";
 import { type DeckRef, MvRateLimit, type RegisterResult, deckName } from "../sites/mv.ts";
 import type { KV } from "../store.ts";
 import { codeHash, parseScan } from "./code.ts";
-import { type Box, nextSlot, parseLayout, type Pick, splitSlot, type Taken } from "./layout.ts";
+import {
+  type Box,
+  canonicalSlot,
+  nextSlot,
+  parseLayout,
+  type Pick,
+  splitSlot,
+  type Taken,
+} from "./layout.ts";
 
 /** The MV pace: one call each 5 s, doubled on a 429 up to 2 min. */
 export const mvPace = { base: 5_000, max: 120_000, tries429: 8 } as const;
@@ -868,9 +876,10 @@ export class ScanQueue {
       if (source.used?.layout !== s.layout) {
         const slots = new Set<string>();
         for (const t of source.texts) {
-          const text = t.trim();
-          if (text !== "" && splitSlot(boxes, text) !== null) {
-            slots.add(text);
+          // A text that a person wrote ("c1 24") is the slot "C124".
+          const slot = t.trim() === "" ? null : canonicalSlot(boxes, t);
+          if (slot !== null) {
+            slots.add(slot);
           }
         }
         source.used = { layout: s.layout, slots };

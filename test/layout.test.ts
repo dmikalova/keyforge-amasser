@@ -7,6 +7,7 @@ import {
   nextSlot,
   parseLayout,
   type Pick,
+  canonicalSlot,
   slotOf,
   slots,
   splitSlot,
@@ -676,7 +677,8 @@ describe("the separator between primary and secondary", () => {
     expect(slot(p)).toBe("E-700");
     expect("box" in p && p.box.id).toBe("E-7");
     expect(splitSlot(b, "E-703")).toEqual({ box: "E-7", pos: 3 });
-    expect(splitSlot(b, "E703")).toBeNull();
+    // Without the separator, a person's text still reads the same.
+    expect(splitSlot(b, "E703")).toEqual({ box: "E-7", pos: 3 });
   });
 
   it("stays fast at 1000 boxes with a separator", () => {
@@ -729,5 +731,104 @@ describe("a primary index without a kind", () => {
 
   it("keeps a kind that is given", () => {
     expect(one({ kind: "letters", from: "A", to: "B" }).boxes).toHaveLength(2);
+  });
+});
+
+describe("a slot that a person wrote", () => {
+  const b = boxesOf(real);
+  const at = (t: string) => splitSlot(b, t);
+
+  it("reads spaces, dashes, underscores, dots and case like the exact slot", () => {
+    for (const t of [
+      "C124",
+      "C1 24",
+      "c1-24",
+      "C1_24",
+      "c1.24",
+      "  C1  24 ",
+      "C-1-2-4",
+      "c 1 _ 24",
+    ]) {
+      expect(at(t)).toEqual({ box: "C1", pos: 24 });
+      expect(canonicalSlot(b, t)).toBe("C124");
+    }
+    expect(at("D600")).toEqual({ box: "D6", pos: 0 });
+    expect(at("A159")).toEqual({ box: "A1", pos: 59 });
+  });
+
+  it("does no arithmetic on the digits", () => {
+    expect(at("C1 5")).toBeNull();
+    expect(at("C1 024")).toBeNull();
+    expect(at("C1 100")).toBeNull();
+    // The sleeved box A1 has 60 positions.
+    expect(at("A1 60")).toBeNull();
+    expect(at("A1 07")).toEqual({ box: "A1", pos: 7 });
+  });
+
+  it("ignores free text and what does not fit", () => {
+    for (const t of ["", "shelf", "Box 3", "C1 24 x", "Z9 01", "C1 2x", "x".repeat(100)]) {
+      expect(at(t)).toBeNull();
+    }
+  });
+
+  it("reads a new box after the last one (E7)", () => {
+    expect(at("e 7 03")).toEqual({ box: "E7", pos: 3 });
+  });
+
+  it("finds the slots of prefix, suffix and separator groups", () => {
+    const g = boxesOf({
+      v: 2,
+      groups: [
+        {
+          prefix: "SH-",
+          primary: { kind: "letters", from: "A", to: "B" },
+          secondary: { from: 1, to: 3 },
+          sep: ".",
+          suffix: "-X",
+          capacity: 100,
+        },
+      ],
+    });
+    // The box A.2 has the slots "SH-A.205-X".
+    expect(g.find((x) => x.id === "SH-A.2-X")).toBeDefined();
+    for (const t of ["SH-A.205-X", "sh a 2 05 x", "SHA205X", "sh_a_2_05_x", "SH-A-2 05 X"]) {
+      expect(splitSlot(g, t)).toEqual({ box: "SH-A.2-X", pos: 5 });
+      expect(canonicalSlot(g, t)).toBe("SH-A.205-X");
+    }
+    expect(splitSlot(g, "A2 05")).toBeNull();
+  });
+
+  it("ignores a text that fits more than one box or position", () => {
+    // The box "A-1" and the reserved box "A1" have different exact slots but squash alike.
+    const two = boxesOf({
+      v: 2,
+      groups: [
+        {
+          primary: { kind: "letters", from: "A", to: "A" },
+          secondary: { from: 1, to: 1 },
+          sep: "-",
+          capacity: 100,
+        },
+        {
+          prefix: "A",
+          primary: { kind: "numbers", from: 1, to: 1 },
+          suffix: "",
+          capacity: 100,
+          reserved: true,
+        },
+      ],
+    });
+    // Exact slots differ ("A-101" and "A101" are not the same text) but both squash to "A101".
+    expect(splitSlot(two, "A-101")).toEqual({ box: "A-1", pos: 1 });
+    expect(splitSlot(two, "A101")).not.toBeNull();
+    expect(splitSlot(two, "a.1.01")).toBeNull();
+  });
+
+  it("marks the slot as taken for the picker", () => {
+    const taken = takenFromSlots(b, ["C1 24", "c1-25", "D6_00", "nonsense", "C1 24"]);
+    expect(taken.get("C1")).toEqual([[24, 25]]);
+    expect(taken.get("D6")).toEqual([[0, 0]]);
+    const p = nextSlot(b, filled(["C124"], "C124"), "append");
+    expect(slot(p)).toBe("C125");
   });
 });

@@ -184,6 +184,32 @@ const posOf = (b: Box, slot: string): number | null => {
   return /^\d+$/.test(d) && Number(d) < b.capacity ? Number(d) : null;
 };
 
+/**
+ * Squash writes a slot of a person in one form: capitals, without spaces,
+ * dashes, underscores and dots ("c1-24" and "C1 24" are "C124"). No digit
+ * changes, so there is no arithmetic: "C1 5" stays "C15".
+ */
+const squash = (s: string): string => s.toUpperCase().replace(/[\s\-_.]/gu, "");
+
+/** The longest text that splitSlot reads loosely (a location is up to 32 characters). */
+const maxLoose = 64;
+
+/** LoosePos is posOf for a squashed slot: the box's head and tail are squashed too. */
+const loosePos = (b: Box, squashed: string): number | null => {
+  const head = squash(b.head);
+  const tail = squash(b.tail);
+  const w = width(b);
+  if (
+    squashed.length !== head.length + w + tail.length ||
+    !squashed.startsWith(head) ||
+    !squashed.endsWith(tail)
+  ) {
+    return null;
+  }
+  const d = squashed.slice(head.length, head.length + w);
+  return /^\d+$/.test(d) && Number(d) < b.capacity ? Number(d) : null;
+};
+
 const headOf = (b: {
   prefix: string;
   primary: string;
@@ -626,14 +652,12 @@ export type Taken = ReadonlyMap<string, readonly (readonly [number, number])[]>;
 export const takenFromSlots = (boxes: readonly Box[], names: Iterable<string>): Taken => {
   const pos = new Map<string, number[]>();
   for (const s of names) {
-    for (const b of boxes) {
-      const p = posOf(b, s);
-      if (p !== null) {
-        const list = pos.get(b.id) ?? [];
-        list.push(p);
-        pos.set(b.id, list);
-        break;
-      }
+    const r = resolve(boxes, s.trim());
+    // Only the boxes of the layout: a new box has no range here.
+    if (r !== null && boxes.includes(r.box)) {
+      const list = pos.get(r.box.id) ?? [];
+      list.push(r.pos);
+      pos.set(r.box.id, list);
     }
   }
   const out = new Map<string, [number, number][]>();
@@ -794,10 +818,13 @@ class Order {
     return i === null ? null : { i, capacity: this.base.baseCapacity };
   }
 
-  /** Locate returns the index of the box and the position of a slot, or null. */
-  locate(slot: string): { i: number; pos: number } | null {
+  /**
+   * Locate returns the index of the box and the position of a slot, or null.
+   * With `loose` the slot is already squashed and the boxes are read squashed.
+   */
+  locate(slot: string, loose = false): { i: number; pos: number } | null {
     for (let i = 0; i < this.auto.length; i++) {
-      const pos = posOf(this.auto[i] as Box, slot);
+      const pos = loose ? loosePos(this.auto[i] as Box, slot) : posOf(this.auto[i] as Box, slot);
       if (pos !== null) {
         return { i, pos };
       }
@@ -807,7 +834,9 @@ class Order {
     }
     const b = this.base;
     const w = width({ ...b, capacity: b.baseCapacity });
-    const m = new RegExp(`^${esc(this.lead)}(\\d+)(\\d{${w}})${esc(b.suffix)}$`).exec(slot);
+    const lead = loose ? squash(this.lead) : this.lead;
+    const tail = loose ? squash(b.suffix) : b.suffix;
+    const m = new RegExp(`^${esc(lead)}(\\d+)(\\d{${w}})${esc(tail)}$`).exec(slot);
     if (m === null || Number(m[2]) >= b.baseCapacity) {
       return null;
     }
@@ -906,25 +935,61 @@ export const nextSlot = (layout: readonly Box[], filled: Filled, mode: Mode): Pi
 };
 
 /**
+ * Resolve finds the box (of the layout, or a new box that the fill order
+ * would make) and the position of a slot. An exact slot comes first. A text
+ * that a person wrote ("c1 24", "C1-24", "C1_24") is read without case,
+ * spaces, dashes, underscores and dots; it must give exactly one box and
+ * position, or it is ignored.
+ */
+const resolve = (layout: readonly Box[], slot: string): { box: Box; pos: number } | null => {
+  for (const b of layout) {
+    const pos = posOf(b, slot);
+    if (pos !== null) {
+      return { box: b, pos };
+    }
+  }
+  const order = layout.every((b) => b.reserved) ? null : new Order(layout);
+  const exact = order?.locate(slot) ?? null;
+  const exactBox = exact === null ? null : (order?.at(exact.i) ?? null);
+  if (exact !== null && exactBox !== null) {
+    return { box: exactBox, pos: exact.pos };
+  }
+  if (slot.length > maxLoose) {
+    return null;
+  }
+  const s = squash(slot);
+  const found = new Map<string, { box: Box; pos: number }>();
+  for (const b of layout) {
+    const pos = loosePos(b, s);
+    if (pos !== null) {
+      found.set(`${b.id}#${pos}`, { box: b, pos });
+    }
+  }
+  const at = order?.locate(s, true) ?? null;
+  const box = at === null ? null : (order?.at(at.i) ?? null);
+  if (at !== null && box !== null) {
+    found.set(`${box.id}#${at.pos}`, { box, pos: at.pos });
+  }
+  return found.size === 1 ? ([...found.values()][0] ?? null) : null;
+};
+
+/**
  * SplitSlot returns the box ID and the position of a slot, for a box of the
  * layout or a new box that the fill order would make (E7), or null for a slot
- * that the layout cannot split (free text, an old label).
+ * that the layout cannot split (free text, an old label, a text that fits
+ * more than one box). A text that a person typed or imported ("c1 24") is
+ * read like "C124".
  */
 export const splitSlot = (
   layout: readonly Box[],
   slot: string,
 ): { box: string; pos: number } | null => {
-  for (const b of layout) {
-    const pos = posOf(b, slot);
-    if (pos !== null) {
-      return { box: b.id, pos };
-    }
-  }
-  if (layout.every((b) => b.reserved)) {
-    return null;
-  }
-  const order = new Order(layout);
-  const at = order.locate(slot);
-  const box = at === null ? null : order.at(at.i);
-  return at === null || box === null ? null : { box: box.id, pos: at.pos };
+  const r = resolve(layout, slot);
+  return r === null ? null : { box: r.box.id, pos: r.pos };
+};
+
+/** CanonicalSlot returns the slot in the form that the scanner writes ("c1 24" gives "C124"), or null. */
+export const canonicalSlot = (layout: readonly Box[], text: string): string | null => {
+  const r = resolve(layout, text.trim());
+  return r === null ? null : slotOf(r.box, r.pos);
 };

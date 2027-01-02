@@ -212,3 +212,14 @@ map as an input (`taken`), next to the set of slots that the device knows.
 In append mode (the default) the picker goes on after the last slot it
 filled and ignores gaps. In fill-gaps mode it takes the lowest free
 position, and skips blocked positions in both modes.
+
+### A slot that a person wrote (amendment 2027-01-02)
+
+A Location is a text. When a person edits it, or Archivist imports it, it can
+be `c1 24`, `C1-24` or `C1_24`. To tell that the slot is taken, the scanner
+reads a text that is not an exact slot in one form: capitals, without spaces,
+dashes, underscores and dots. The digits stay as written: there is no
+arithmetic (`C1 5` is not `C105`), and the position has its full width. A text
+that gives more than one box or position is ignored, as free text is. The
+exact slots, and the slots of a new box after the last one (E7), read as
+before.
